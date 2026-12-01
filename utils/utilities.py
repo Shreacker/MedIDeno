@@ -9,9 +9,16 @@ from pathlib import Path
 
 from data_utils.ChestLDCT import WIN_MAX, WIN_MIN
 from torch.optim.lr_scheduler import LambdaLR
-from models.resunet import ResUNetDenoiser
 
-MODELS = {'ResUNet': ResUNetDenoiser}
+def str_to_bool(val):
+    if isinstance(val, bool):
+        return val
+    val = str(val).lower()
+    if val in ('y', 'yes', 't', 'true', 'on', '1'):
+        return True
+    if val in ('n', 'no', 'f', 'false', 'off', '0'):
+        return False
+    raise ValueError(f'Invalid truth value {val}.')
 
 def setup_logging(run_dir: Path) -> None:
     fmt = logging.Formatter('%(asctime)s %(levelname)s %(name)s: %(message)s', '%Y-%m-%d %H:%M:%S')
@@ -69,18 +76,33 @@ def save_ckpt(path: Path, model, opt, sched, scaler, epoch: int, best: float, ar
         'metrics': metrics,
     }, path)
 
-def get_model(args, device) -> torch.nn.Module:
-    if args.model not in MODELS:
-        raise ValueError(f'unknown model {args.model}, choose from {list(MODELS)}')
-    model = MODELS[args.model](n_slices=args.n_slices).to(device)
+def get_model(m_args: dict, device, n_slices: int | None=None) -> torch.nn.Module:
+    from models.resunet import ResUNetDenoiser
+    models = {'resunet': ResUNetDenoiser}
+
+    arch = m_args['architecture']
+    if arch.lower() not in models:
+        raise ValueError(f'unknown model {arch}, choose from {list(models)}')
+    if n_slices is not None:
+        m_args = {**m_args, 'n_slices': n_slices}
+    model = models[arch](d_args=m_args).to(device)
     nb_params = sum(p.numel() for p in model.parameters())
     print(f'No. model params: {nb_params}')
+    
     return model
 
-def create_optimizer(model: torch.nn.Module, args, steps_per_epoch: int):
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
-    total = args.epochs * steps_per_epoch
-    warm = args.warmup_epochs * steps_per_epoch
+def create_optimizer(model: torch.nn.Module, o_args: dict, epochs: int, warmup_epochs: int, steps_per_epoch: int):
+    optimizers = {'adamw': torch.optim.AdamW, 'adam': torch.optim.Adam}
+    name = o_args.get('optimizer', 'AdamW').lower()
+    if name not in optimizers:
+        raise ValueError(f"unknown optimizer {o_args['optimizer']}, choose from {list(optimizers)}")
+    base_lr = o_args['base_lr']
+    opt = optimizers[name](model.parameters(), lr=base_lr, weight_decay=o_args.get('weight_decay', 0.0))
+
+    total = epochs * steps_per_epoch
+    warm = warmup_epochs * steps_per_epoch
+    floor = o_args.get('lr_min', 0.0) / base_lr
     sched = LambdaLR(opt, lambda s: (s + 1) / warm if s < warm
-                     else 0.5*(1 + math.cos(math.pi*(s - warm) / max(1, total - warm))))
+                     else floor + (1 - floor)*0.5*(1 + math.cos(math.pi*(s - warm) / max(1, total - warm))))
+    
     return opt, sched
