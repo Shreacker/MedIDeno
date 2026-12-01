@@ -11,6 +11,7 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset, DataLoader
 from pydicom import dcmread
+from tqdm import tqdm
 
 log = logging.getLogger(__name__)
 
@@ -176,7 +177,8 @@ def _z_of(ds) -> float:
 
 def load_series(series_dir: str | os.PathLike) -> tuple[np.ndarray, np.ndarray, dict]:
     slices, uids, h0 = [], set(), None
-    for f in Path(series_dir).iterdir():
+    files = list(Path(series_dir).iterdir())
+    for f in tqdm(files, desc=Path(series_dir).name, unit='file', leave=False, dynamic_ncols=True):
         if not f.is_file():
             continue
         try:
@@ -303,7 +305,9 @@ def build_cache(
     cache.mkdir(parents=True, exist_ok=True)
     done = []
 
-    for rec in records:
+    pbar = tqdm(records, desc='Caching patients', unit='patient', dynamic_ncols=True)
+    for rec in pbar:
+        pbar.set_postfix(pid=rec.patient_id)
         f_full, f_low, f_meta = (cache / f"{rec.patient_id}_{s}" for s in ('full.npy', 'low.npy', 'meta.json'))
         if not overwrite and f_full.exists() and f_low.exists() and f_meta.exists():
             done.append(rec.patient_id)
