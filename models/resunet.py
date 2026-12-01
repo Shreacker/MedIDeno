@@ -3,6 +3,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from typing import Sequence
 
+from utils.utilities import str_to_bool
+
 def make_norm(kind: str, c: int) -> nn.Module:
     if kind == 'ln':
         return LayerNorm2d(c)
@@ -109,39 +111,39 @@ class PSPPooling(nn.Module):
         return self.fuse(torch.cat([x] + outs, 1))
 
 class ResUNetDenoiser(nn.Module):
-    def __init__(
-            self,
-            n_slices: int=5,
-            base: int=32,
-            depth: int=4,
-            dilations: Sequence[Sequence[int]] = ((1, 3, 7, 15), (1, 3, 7), (1, 3, 7), (1, 3)),
-            norm: str='ln',
-            pad_mode: str='reflect',
-            down_mode: str='conv2x2',
-            psp_mode: str='fixed',
-            psp_sizes: Sequence[int] = (16, 8, 4, 2),
-            final_psp: bool=False,
-            residual: bool=True,
-    ):
+    def __init__(self, d_args):
         super().__init__()
-        assert len(dilations) == depth
-        self.n_slices, self.residual = n_slices, residual
-        ch = [base * 2**i for i in range(depth)]
 
-        self.stem = ConvNorm(n_slices, base, 1, norm=norm)
-        self.enc = nn.ModuleList(ResBlockA(c, d, norm, pad_mode) for c, d in zip(ch, dilations))
-        self.down = nn.ModuleList(Down(ch[i], ch[i + 1], down_mode) for i in range(depth - 1))
-        self.psp_mid = PSPPooling(ch[-1], psp_sizes, psp_mode, norm)
+        self.d_args = d_args
+        self.n_slices = d_args.get('n_slices', 5)
+        self.base = d_args.get('base', 32)
+        self.depth = d_args.get('depth', 4)
+        self.dilations = d_args.get('dilations', ((1, 3, 7, 15), (1, 3, 7), (1, 3, 7), (1, 3)))
+        self.norm = d_args.get('norm', 'ln')
+        self.pad_mode = d_args.get('pad_mode', 'reflect')
+        self.down_mode = d_args.get('down_mode', 'conv2x2')
+        self.psp_mode = d_args.get('psp_mode', 'fixed')
+        self.psp_sizes = d_args.get('psp_sizes', (16, 8, 4, 2))
+        self.final_psp = str_to_bool(d_args.get('final_psp', 'False'))
+        self.residual = str_to_bool(d_args.get('residual', 'True'))
 
-        self.up = nn.ModuleList(Up(ch[i + 1], ch[i], norm) for i in reversed(range(depth - 1)))
-        self.comb = nn.ModuleList(Combine(ch[i], norm) for i in reversed(range(depth - 1)))
-        self.dec = nn.ModuleList(ResBlockA(ch[i], dilations[i], norm, pad_mode)
-                                 for i in reversed(range(depth - 1)))
-        self.comb_stem = Combine(base, norm)
-        self.psp_out = PSPPooling(base, psp_sizes, psp_mode, norm) if final_psp else nn.Identity()
+        assert len(self.dilations) == self.depth
+        ch = [self.base * 2**i for i in range(self.depth)]
 
-        self.head = nn.Conv2d(base, 1, 1)
-        if residual:
+        self.stem = ConvNorm(self.n_slices, self.base, 1, norm=self.norm)
+        self.enc = nn.ModuleList(ResBlockA(c, d, self.norm, self.pad_mode) for c, d in zip(ch, self.dilations))
+        self.down = nn.ModuleList(Down(ch[i], ch[i + 1], self.down_mode) for i in range(self.depth - 1))
+        self.psp_mid = PSPPooling(ch[-1], self.psp_sizes, self.psp_mode, self.norm)
+
+        self.up = nn.ModuleList(Up(ch[i + 1], ch[i], self.norm) for i in reversed(range(self.depth - 1)))
+        self.comb = nn.ModuleList(Combine(ch[i], self.norm) for i in reversed(range(self.depth - 1)))
+        self.dec = nn.ModuleList(ResBlockA(ch[i], self.dilations[i], self.norm, self.pad_mode)
+                                    for i in reversed(range(self.depth - 1)))
+        self.comb_stem = Combine(self.base, self.norm)
+        self.psp_out = PSPPooling(self.base, self.psp_sizes, self.psp_mode, self.norm) if self.final_psp else nn.Identity()
+
+        self.head = nn.Conv2d(self.base, 1, 1)
+        if self.residual:
             nn.init.zeros_(self.head.weight)
             nn.init.zeros_(self.head.bias)
 
