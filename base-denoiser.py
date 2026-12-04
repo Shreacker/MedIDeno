@@ -102,7 +102,10 @@ def main(args: argparse.Namespace) -> None:
     if device.type == 'cuda':
         torch.backends.cudnn.benchmark = True
     log.info('run=%s device=%s amp=%s', run_name, device, amp)
-    common = dict(data_root=config['data_root'], cache_dir=args.cache_dir, n_slices=config['n_slices'], seed=seed)
+    ###
+    cache_dir = Path(args.cache_dir) if args.cache_dir else output_dir / Path(args.config).stem / 'cache_2p5d'
+    log.info('cache=%s', cache_dir)
+    common = dict(data_root=config['data_root'], cache_dir=cache_dir, n_slices=config['n_slices'], seed=seed)
 
     print('--Base 2.5D Denoiser params count--')
     model = get_model(model_config, device, n_slices=config['n_slices'])
@@ -139,6 +142,7 @@ def main(args: argparse.Namespace) -> None:
         with csv_path.open('w', newline='') as f:
             csv.DictWriter(f, CSV_FIELDS).writeheader()
 
+    # Training
     for epoch in range(start, config['epochs'] + 1):
         model.train()
         t0, running = time.time(), 0.0
