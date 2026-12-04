@@ -1,5 +1,5 @@
 import os
-import copy
+###
 import json
 import re
 import logging
@@ -8,6 +8,7 @@ from pathlib import Path
 from dataclasses import dataclass, asdict
 
 import numpy as np
+import pandas as pd
 import torch
 from torch.utils.data import Dataset, DataLoader
 from pydicom import dcmread
@@ -22,9 +23,6 @@ FOV_HU = -1024.0
 
 def hu_to_unit(hu):
     return (np.clip(hu, WIN_MIN, WIN_MAX) - WIN_MIN) / (WIN_MAX - WIN_MIN)
-
-def unit_to_hu(x):
-    return x*(WIN_MAX - WIN_MIN) + WIN_MIN
 
 def _rescale(ds) -> tuple[float, float]:
     return float(getattr(ds, 'RescaleSlope', 1.0)), float(getattr(ds, 'RescaleIntercept', 0.0))
@@ -74,7 +72,6 @@ class Dataset_ChestLDCT(Dataset):
         return self._vols[p]
 
     normalize = staticmethod(hu_to_unit)
-    denormalize = staticmethod(unit_to_hu)
 
     def _crop_origin(self, target_hu: np.ndarray) -> tuple[int, int]:
         H, W = target_hu.shape
@@ -206,7 +203,7 @@ def load_series(series_dir: str | os.PathLike) -> tuple[np.ndarray, np.ndarray, 
         log.warning('%s: duplicate z positions', series_dir)
 
     vol = np.stack([t[1] for t in slices])
-    meta ={
+    meta = {
         'manufacturer': str(getattr(h0, 'Manufacturer', '')),
         'model': str(getattr(h0, 'ManufacturerModelName', '')),
         'kernel': str(getattr(h0, 'ConvolutionKernel', '')),
@@ -217,74 +214,6 @@ def load_series(series_dir: str | os.PathLike) -> tuple[np.ndarray, np.ndarray, 
     return vol, z, meta
 
 ###
-def load_2p5d_stack(
-        dcm_paths: Sequence[str | os.PathLike],
-        device: Optional[str | torch.device]=None
-) -> dict:
-    assert len(dcm_paths) % 2 == 1, 'number of slices must be odd'
-    slices = []
-    for f in dcm_paths:
-        ds = dcmread(f, force=True)
-        sop = str(getattr(ds, 'SOPClassUID', ''))
-        if sop != CT_IMAGE_STORAGE:
-            raise ValueError(f'{f}: SOPClassUID {sop} is not CT Image Storage')
-        slices.append((_z_of(ds), ds))
-
-    slices.sort(key=lambda t: t[0])
-    z = np.array([t[0] for t in slices], dtype=np.float64)
-    dss = [t[1] for t in slices]
-    c = len(dss) // 2
-
-    slopes, intercepts = np.array([_rescale(ds) for ds in dss], np.float32).T
-    ds_center = dss[c]
-
-    hu = [ds.pixel_array.astype(np.float32)*m + b for ds, m, b in zip(dss, slopes, intercepts)]
-    if len({h.shape for h in hu}) != 1:
-        raise ValueError(f'slice shapes differ: {[h.shape for h in hu]}')
-    hu = np.stack(hu)
-
-    mask = (hu[c] > FOV_HU).astype(np.float32)[None, None]
-    x = hu_to_unit(hu)[None]
-
-    if device is None:
-        device = 'cuda' if torch.cuda.is_available() else 'cpu'
-
-    return {
-        'x': torch.from_numpy(np.ascontiguousarray(x)).to(device),
-        'mask': torch.from_numpy(mask).to(device),
-        'slopes': slopes,
-        'intercepts': intercepts,
-        'z': z,
-        'ds_center': ds_center
-    }
-
-###
-def save_center_dcm(
-        pred,
-        ds_center,
-        path: str | os.PathLike,
-        keep_outside_fov: bool=True
-) -> None:
-    if torch.is_tensor(pred):
-        pred = pred.detach().float().cpu().numpy()
-    pred = np.asarray(pred, np.float32).squeeze()
-    hu = unit_to_hu(pred)
-
-    ds = copy.deepcopy(ds_center)
-    m, b = _rescale(ds)
-    if keep_outside_fov:
-        orig = ds.pixel_array.astype(np.float32)*m + b
-        hu = np.where(orig > FOV_HU, hu, orig)
-
-    signed = int(getattr(ds, 'PixelRepresentation', 0)) == 1
-    bits = int(getattr(ds, 'BitsStored', 16))
-    lo, hi = (-(1 << (bits - 1)), (1 << (bits - 1)) - 1) if signed else (0, (1 << bits) - 1)
-    raw = np.clip(np.round((hu - b) / m), lo, hi).astype(np.int16 if signed else np.uint16)
-
-    ds.set_pixel_data(raw, photometric_interpretation='MONOCHROME2', bits_stored=bits)
-    ds.SeriesDescription = (str(getattr(ds, 'SeriesDescription', '')) + ' denoised').strip()
-    ds.save_as(path, enforce_file_format=True)
-
 def _pair_by_z(z_full: np.ndarray, z_low: np.ndarray, tol: float) -> tuple[np.ndarray, np.ndarray]:
     j = np.searchsorted(z_low, z_full)
     j = np.clip(j, 1, len(z_low) - 1) if len(z_low) > 1 else np.zeros_like(j)
@@ -352,19 +281,92 @@ def build_cache(
 
     return done
 
-def split_patients(patient_ids: Sequence[str], ratios=(0.8, 0.1, 0.1), seed: int=21) -> dict[str, list[str]]:
+###
+def _patient_info(patient_ids: Sequence[str], metadata_csv: str | os.PathLike, n_age_bins: int):
+    meta = pd.read_csv(metadata_csv, usecols=['PatientID', 'PatientSex', 'PatientAge'], dtype=str)
+    meta = meta.drop_duplicates('PatientID').set_index('PatientID').reindex(list(patient_ids))
+    info = pd.DataFrame(index=meta.index)
+    info['sex'] = meta['PatientSex'].fillna('U')
+    info['age'] = pd.to_numeric(meta['PatientAge'].str.extract(r'^(\d+)Y$', expand=False), errors='coerce')
+    age_bin = pd.qcut(info['age'], n_age_bins, labels=False, duplicates='drop')
+    info['stratum'] = info['sex'] + '_' + age_bin.map(lambda b: 'U' if pd.isna(b) else f'A{int(b)}')
+    missing = info['age'].isna() | (info['sex'] == 'U')
+    if missing.any():
+        log.warning('%d patients without sex/age in metadata: %s', missing.sum(), info.index[missing].tolist())
+
+    return info
+
+###
+def _largest_remainder(ideal: np.ndarray) -> np.ndarray:
+    out = np.floor(ideal).astype(int)
+    rest = int(round(ideal.sum())) - out.sum()
+    out[np.argsort(-(ideal - out), kind='stable')[:rest]] += 1
+
+    return out
+
+###
+def split_patients(
+        patient_ids: Sequence[str],
+        ratios=(0.8, 0.1, 0.1),
+        seed: int=21,
+        metadata_csv: Optional[str | os.PathLike]=None,
+        n_age_bins: int=3
+) -> dict[str, list[str]]:
     ids = sorted(patient_ids)
     rng = np.random.default_rng(seed)
-    rng.shuffle(ids)
-    n = len(ids)
-    n_tr = int(round(ratios[0] * n))
-    n_va = int(round(ratios[1] * n))
+    names = ('train', 'val', 'test')
+    r = np.asarray(ratios, dtype=np.float64) / np.sum(ratios)
 
-    return {
-        'train': sorted(ids[:n_tr]),
-        'val': sorted(ids[n_tr:n_tr+n_va]),
-        'test': sorted(ids[n_tr+n_va:])
-    }
+    info = None
+    if metadata_csv is not None and Path(metadata_csv).exists():
+        info = _patient_info(ids, metadata_csv, n_age_bins)
+        groups = {k: sorted(v) for k, v in info.groupby('stratum').groups.items()}
+    else:
+        if metadata_csv is not None:
+            log.warning('%s not found, falling back to random split', metadata_csv)
+        groups = {'all': ids}
+
+    strata = sorted(groups)
+    ideal = np.array([[len(groups[st]) * ri for ri in r] for st in strata])
+    alloc = np.floor(ideal).astype(int)
+    row_def = np.array([len(groups[st]) for st in strata]) - alloc.sum(1)
+    col_def = _largest_remainder(len(ids) * r) - alloc.sum(0)
+    frac = ideal - alloc
+    order = np.lexsort((rng.random(frac.size), -frac.ravel()))
+    for flat in order:
+        i, k = divmod(int(flat), len(names))
+        if row_def[i] > 0 and col_def[k] > 0:
+            alloc[i, k] += 1
+            row_def[i] -= 1
+            col_def[k] -= 1
+
+    splits = {n: [] for n in names}
+    for i, st in enumerate(strata):
+        members = list(groups[st])
+        rng.shuffle(members)
+        bounds = np.cumsum(alloc[i])
+        for k, n in enumerate(names):
+            splits[n].extend(members[bounds[k] - alloc[i, k]:bounds[k]])
+    splits = {n: sorted(v) for n, v in splits.items()}
+
+    for n, v in splits.items():
+        if info is not None and v:
+            sub = info.loc[v]
+            log.info('%s: %d patients, sex %s, age mean %.1f [%d-%d]', n, len(v),
+                     sub['sex'].value_counts().to_dict(), sub['age'].mean(), sub['age'].min(), sub['age'].max())
+        else:
+            log.info('%s: %d patients', n, len(v))
+
+    return splits
+
+###
+def _check_disjoint(splits: dict[str, list[str]]) -> None:
+    names = list(splits)
+    for i, a in enumerate(names):
+        for b in names[i + 1:]:
+            both = set(splits[a]) & set(splits[b])
+            if both:
+                raise ValueError(f'patients in both {a} and {b}: {sorted(both)}')
 
 def get_loader(
         data_root: str | os.PathLike = 'data/Chest-LDCT-data',
@@ -376,6 +378,7 @@ def get_loader(
         cache_dir: Optional[str | os.PathLike]=None,
         split_ratios: Sequence[float]=(0.8, 0.1, 0.1),
         seed: int=21,
+        n_age_bins: int=3,
         patient_ids: Optional[Sequence[str]]=None,
         **kwargs,
 ) -> DataLoader:
@@ -384,14 +387,28 @@ def get_loader(
 
     split_file = cache_dir / 'splits.json'
     if patient_ids is None:
+        metadata_csv = Path(data_root) / 'metadata' / 'metadata.csv'
+        settings = {
+            'method': 'sex_age_stratified' if metadata_csv.exists() else 'random',
+            'seed': int(seed),
+            'ratios': [float(r) for r in split_ratios],
+            'n_age_bins': int(n_age_bins)
+        }
         if split_file.exists():
-            splits = json.loads(split_file.read_text())
+            saved = json.loads(split_file.read_text())
+            if 'settings' not in saved:
+                log.warning('%s has no saved split settings, cannot verify seed/ratios', split_file)
+            elif saved['settings'] != settings:
+                raise ValueError(f"{split_file} was made with {saved['settings']}, current call uses {settings}; "
+                                 'delete it to re-split or use the matching settings')
+            splits = {k: saved[k] for k in ('train', 'val', 'test')}
         else:
             records = scan_patients(data_root)
             cached = build_cache(records, cache_dir)
-            splits = split_patients(cached, split_ratios, seed)
-            split_file.write_text(json.dumps(splits, indent=1))
+            splits = split_patients(cached, split_ratios, seed, metadata_csv=metadata_csv, n_age_bins=n_age_bins)
+            split_file.write_text(json.dumps({'settings': settings, **splits}, indent=1))
             log.info('splits: %s', {k: len(v) for k, v in splits.items()})
+        _check_disjoint(splits)
         patient_ids = splits[split]
 
     train = split == 'train'
