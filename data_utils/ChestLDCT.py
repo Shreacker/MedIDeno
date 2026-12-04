@@ -1,5 +1,4 @@
 import os
-###
 import json
 import re
 import logging
@@ -12,7 +11,7 @@ import pandas as pd
 import torch
 from torch.utils.data import Dataset, DataLoader
 from pydicom import dcmread
-from tqdm import tqdm
+from tqdm.auto import tqdm
 
 log = logging.getLogger(__name__)
 
