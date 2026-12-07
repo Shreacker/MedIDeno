@@ -5,6 +5,7 @@ import argparse
 import csv
 import json
 import math
+import shutil
 import time
 import logging
 from pathlib import Path
@@ -20,12 +21,12 @@ from utils.utilities import *
 
 log = logging.getLogger('base-denoiser')
 CSV_FIELDS = ['epoch', 'lr', 'train_loss', 'time_s',
-              'val_psnr', 'val_ssim', 'val_rmse_hu',
+              'grad_norm_mean', 'grad_norm_max', 'loss_scale', 'skipped_steps', 'gpu_mem_gb',
+              'val_loss', 'val_psnr', 'val_ssim', 'val_rmse_hu',
               'val_ldct_psnr', 'val_ldct_ssim', 'val_ldct_rmse_hu']
 
-###
 @torch.no_grad()
-def evaluate(model, loader, device, amp: bool, w, desc: str='eval') -> dict:
+def evaluate(model, loader, device, amp: bool, w, loss: str, desc: str='eval', rows: list | None=None) -> dict:
     model.eval()
     sums, n = {}, 0
     
@@ -39,9 +40,19 @@ def evaluate(model, loader, device, amp: bool, w, desc: str='eval') -> dict:
             p = model(x)
         c = x.shape[1] // 2
     
+        ###
+        d = p.float() - y
+        sums['loss'] = sums.get('loss', 0.0) + masked_mean(d.abs() if loss == 'l1' else d.pow(2), m).sum().item()
+        table = {}
         for prefix, out in (('', p.float()), ('ldct_', x[:, c:c + 1])):
             for k, v in image_metrics(out, y, m, w).items():
                 sums[prefix + k] = sums.get(prefix + k, 0.0) + v.sum().item()
+                table[prefix + k] = v.tolist()
+            if rows is not None:
+                table.update({prefix + k: v.tolist() for k, v in detail_metrics(out, y, m, w).items()})
+        if rows is not None:
+            for i, (pid, z) in enumerate(zip(b['patient_id'], b['slice_idx'].tolist())):
+                rows.append({'patient_id': pid, 'slice_idx': z, **{k: v[i] for k, v in table.items()}})
         n += x.shape[0]
     
         pbar.set_postfix(psnr=f"{sums['psnr'] / n:.3f}", ssim=f"{sums['ssim'] / n:.4f}")
@@ -56,12 +67,44 @@ def eval_loader(loader: DataLoader, max_items: int, batch_size: int, num_workers
     return DataLoader(ds, batch_size=batch_size, shuffle=False, num_workers=num_workers,
                       pin_memory=torch.cuda.is_available(), persistent_workers=num_workers > 0)
 
+###
+@torch.no_grad()
+def save_test_images(model, dataset, rows: list[dict], device, amp: bool, out_dir: Path) -> None:
+    model.eval()
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    out_dir.mkdir(parents=True)
+    by_patient = {}
+    for i, r in enumerate(rows):
+        by_patient.setdefault(r['patient_id'], []).append(i)
+    for pid, idx in tqdm(by_patient.items(), desc='[test images]', unit='patient', leave=False, dynamic_ncols=True):
+        for kind, i in (('middle', idx[len(idx) // 2]), ('worst', min(idx, key=lambda j: rows[j]['psnr']))):
+            b, r = dataset[i], rows[i]
+            x = b['input'][None].to(device)
+            with torch.autocast(device.type, enabled=amp):
+                p = model(x)
+            save_slice_png(out_dir / f"{pid}_{kind}_z{r['slice_idx']:04d}.png", x[:, x.shape[1] // 2], p, b['target'],
+                           f"{pid} slice {r['slice_idx']} ({kind}): PSNR {r['ldct_psnr']:.2f} -> {r['psnr']:.2f} dB, "
+                           f"SSIM {r['ldct_ssim']:.4f} -> {r['ssim']:.4f}")
+
 def run_test(model, common: dict, args, config: dict, device, amp: bool, w, out_path: Path) -> dict:
     test_loader = eval_loader(get_loader(split='test', num_workers=0, **common),
                               0, config['val_batch_size'], args.num_workers)
-    test = evaluate(model, test_loader, device, amp, w, desc='[test]')
-    out_path.write_text(json.dumps(test, indent=1))
+    ###
+    run_dir = out_path.parent
+    check_split(common['cache_dir'], run_dir)
+    rows = []
+    test = evaluate(model, test_loader, device, amp, w, config['loss'], desc='[test]', rows=rows)
+    patients = save_test_tables(rows, run_dir).drop(columns='n_slices')
+    out_path.write_text(json.dumps({
+        **test,
+        'patient_mean': patients.mean().to_dict(),
+        'patient_std': patients.std().to_dict()
+    }, indent=1))
     log.info('test (%d slices) | %s', len(test_loader.dataset), ' '.join(f'{k}={v:.4g}' for k, v in test.items()))
+    save_test_images(model, test_loader.dataset, rows, device, amp, run_dir / 'test_images')
+    log.info('test tables and images saved to %s', run_dir)
+    
     return test
 
 def load_weights(model, path) -> None:
@@ -100,8 +143,9 @@ def main(args: argparse.Namespace) -> None:
         raise FileNotFoundError(f'--resume: {last_path} does not exist')
 
     setup_logging(run_dir)
-    (run_dir / 'args.json').write_text(json.dumps(vars(args), indent=1))
-    (run_dir / 'config.json').write_text(json.dumps(config, indent=1))
+    if not args.eval:
+        (run_dir / 'args.json').write_text(json.dumps(vars(args), indent=1))
+        (run_dir / 'config.json').write_text(json.dumps(config, indent=1))
     seed = args.seed
     set_seed(args.seed)
 
@@ -113,6 +157,7 @@ def main(args: argparse.Namespace) -> None:
     gpus = select_gpus(device, args.n_gpus)
     log.info('run=%s device=%s gpus=%s amp=%s', run_name, device,
              [torch.cuda.get_device_name(i) for i in gpus], amp)
+    log_launch(run_dir, 'eval' if args.eval else 'resume' if args.resume else 'train', args, config, gpus)
 
     cache_dir = Path(args.cache_dir) if args.cache_dir else output_dir / Path(args.config).stem / 'cache_2p5d'
     log.info('cache=%s', cache_dir)
@@ -133,11 +178,16 @@ def main(args: argparse.Namespace) -> None:
                               patch_size=config['patch_size'], **common)
     val_loader = eval_loader(get_loader(split='val', num_workers=0, **common),
                              args.val_max_slices, config['val_batch_size'], args.num_workers)
+
+    if args.resume:
+        check_split(cache_dir, run_dir)
+    shutil.copyfile(cache_dir / 'splits.json', run_dir / 'splits.json')
     log.info('train batches/epoch=%d, val slices=%d', len(train_loader), len(val_loader.dataset))
 
     opt, sched = create_optimizer(model, optim_config, config['epochs'], config['warmup_epochs'], len(train_loader))
     scaler = torch.amp.GradScaler(device.type, enabled=amp)
 
+    # Resume training
     start, best = 1, -math.inf
     if args.resume:
         ck = torch.load(last_path, map_location='cpu', weights_only=False)
@@ -154,14 +204,15 @@ def main(args: argparse.Namespace) -> None:
         del ck
 
     csv_path = run_dir / 'metrics.csv'
-    if not csv_path.exists():
-        with csv_path.open('w', newline='') as f:
-            csv.DictWriter(f, CSV_FIELDS).writeheader()
+    prepare_metrics_csv(csv_path, CSV_FIELDS, start, args.resume)
 
     # Training
     for epoch in range(start, config['epochs'] + 1):
         net.train()
         t0, running = time.time(), 0.0
+        grad_norms, skipped = [], 0
+        for i in gpus:
+            torch.cuda.reset_peak_memory_stats(i)
         
         pbar = tqdm(train_loader, desc=f'Epoch {epoch}/{config['epochs']} [train]', unit='batch', dynamic_ncols=True)
         for it, b in enumerate(pbar, 1):
@@ -178,11 +229,20 @@ def main(args: argparse.Namespace) -> None:
                 scaler.scale(loss).backward()
                 batch_loss += loss.item()
 
-            if optim_config['grad_clip'] > 0:
-                scaler.unscale_(opt)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), optim_config['grad_clip'])
+            ###
+            scaler.unscale_(opt)
+            clip = optim_config['grad_clip'] if optim_config['grad_clip'] > 0 else math.inf
+            grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), clip).item()
+            if not math.isfinite(batch_loss) or not (amp or math.isfinite(grad_norm)):
+                log.error('non-finite loss or gradient at epoch %d batch %d (loss=%s, grad_norm=%s, slices=%s)',
+                          epoch, it, batch_loss, grad_norm, list(zip(b['patient_id'], b['slice_idx'].tolist())))
+                raise FloatingPointError(f'training diverged at epoch {epoch} batch {it}, see train.log')
+            if math.isfinite(grad_norm):
+                grad_norms.append(grad_norm)
+            scale = scaler.get_scale()
             scaler.step(opt)
             scaler.update()
+            skipped += scaler.get_scale() < scale
             sched.step()
 
             running += batch_loss
@@ -192,15 +252,23 @@ def main(args: argparse.Namespace) -> None:
                          epoch, it, len(train_loader), running / it, opt.param_groups[0]['lr'])
 
         row = {'epoch': epoch, 'lr': opt.param_groups[0]['lr'],
-               'train_loss': running / max(len(train_loader), 1), 'time_s': time.time() - t0}
+               'train_loss': running / max(len(train_loader), 1), 'time_s': time.time() - t0,
+               'grad_norm_mean': float(np.mean(grad_norms)) if grad_norms else math.nan,
+               'grad_norm_max': max(grad_norms, default=math.nan),
+               'loss_scale': scaler.get_scale(), 'skipped_steps': skipped}
 
         if epoch % args.val_every == 0 or epoch == config['epochs']:
-            val = evaluate(net, val_loader, device, amp, w, desc=f'Epoch {epoch}/{config['epochs']} [val]')
+            val = evaluate(net, val_loader, device, amp, w, config['loss'], desc=f'Epoch {epoch}/{config['epochs']} [val]')
             row.update({f'val_{k}': v for k, v in val.items()})
+
+            if not math.isfinite(row['val_loss']):
+                raise FloatingPointError(f'non-finite validation loss at epoch {epoch}')
             if row['val_psnr'] > best:
                 best = row['val_psnr']
                 save_ckpt(best_path, model, opt, sched, scaler, epoch, best, args, row)
                 log.info('new best val PSNR %.3f -> %s', best, best_path)
+
+        row['gpu_mem_gb'] = max((torch.cuda.max_memory_allocated(i) for i in gpus), default=0) / 1024**3
         save_ckpt(last_path, model, opt, sched, scaler, epoch, best, args, row)
 
         with csv_path.open('a', newline='') as f:

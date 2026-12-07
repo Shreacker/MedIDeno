@@ -1,8 +1,14 @@
+import csv
+import json
+import platform
+import subprocess
 import sys
 import math
 import random
 import logging
+from datetime import datetime
 import numpy as np
+import pandas as pd
 import torch
 import torch.nn.functional as F
 from pathlib import Path
@@ -11,6 +17,10 @@ from data_utils.ChestLDCT import WIN_MAX, WIN_MIN
 from torch.optim.lr_scheduler import LambdaLR
 
 log = logging.getLogger(__name__)
+TISSUES = {'lung': (-950.0, -500.0), 'soft': (-150.0, 250.0), 'bone': (300.0, 1000.0)}
+WINDOWS = {'lung': (-1350.0, 150.0), 'soft tissue': (-160.0, 240.0)}
+MIN_TISSUE_PX = 100
+EDGE_HU_PER_PX = 30.0
 
 def str_to_bool(val):
     if isinstance(val, bool):
@@ -101,6 +111,106 @@ def image_metrics(pred, tgt, mask, w) -> dict:
         'ssim': masked_mean(ssim_map(pred, tgt, w), mask),
         'rmse_hu': mse.sqrt() * (WIN_MAX - WIN_MIN),
     }
+
+def sharpness(pred, tgt, mask, w) -> torch.Tensor:
+    def grad(t):
+        return ((t[..., 1:-1, 2:] - t[..., 1:-1, :-2]) / 2, (t[..., 2:, 1:-1] - t[..., :-2, 1:-1]) / 2)
+
+    p = w.shape[-1] // 2
+    sx, sy = grad(F.conv2d(F.pad(tgt, (p, p, p, p), mode='reflect'), w))
+    mag = torch.sqrt(sx**2 + sy**2)
+    edge = mask[..., 1:-1, 1:-1] * (mag > EDGE_HU_PER_PX / (WIN_MAX - WIN_MIN))
+    nx, ny = sx / mag.clamp_min(1e-8), sy / mag.clamp_min(1e-8)
+    (px, py), (tx, ty) = grad(pred), grad(tgt)
+    num = ((px*nx + py*ny) * edge).flatten(1).sum(1)
+    den = ((tx*nx + ty*ny) * edge).flatten(1).sum(1)
+    return torch.where(edge.flatten(1).sum(1) >= MIN_TISSUE_PX, num / den, torch.nan)
+
+def detail_metrics(pred, tgt, mask, w) -> dict:
+    pred = pred.clamp(0, 1)
+    err = (pred - tgt) * (WIN_MAX - WIN_MIN)
+    tgt_hu = tgt * (WIN_MAX - WIN_MIN) + WIN_MIN
+    out = {'bias_hu': masked_mean(err, mask), 'sharpness': sharpness(pred, tgt, mask, w)}
+    for name, (lo, hi) in TISSUES.items():
+        region = mask * (tgt_hu >= lo) * (tgt_hu <= hi)
+        ok = region.flatten(1).sum(1) >= MIN_TISSUE_PX
+        out[f'rmse_{name}_hu'] = torch.where(ok, masked_mean(err**2, region).sqrt(), torch.nan)
+        out[f'bias_{name}_hu'] = torch.where(ok, masked_mean(err, region), torch.nan)
+    return out
+
+def save_test_tables(rows: list[dict], run_dir: Path) -> pd.DataFrame:
+    df = pd.DataFrame(rows)
+    df.to_csv(run_dir / 'test_per_slice.csv', index=False)
+    groups = df.drop(columns='slice_idx').groupby('patient_id')
+    patients = groups.mean()
+    patients.insert(0, 'n_slices', groups.size())
+    patients.to_csv(run_dir / 'test_per_patient.csv')
+    return patients
+
+def save_slice_png(path: Path, low, pred, full, title: str) -> None:
+    from matplotlib.figure import Figure
+    low, pred, full = (t.squeeze().float().cpu().clamp(0, 1).numpy() * (WIN_MAX - WIN_MIN) + WIN_MIN
+                       for t in (low, pred, full))
+    fig = Figure(figsize=(17, 8.5), layout='constrained')
+    axes = fig.subplots(2, 4)
+    errors = (('denoised - full dose', pred - full), ('low dose - full dose', low - full))
+    for ax_row, (win, (lo, hi)), (err_name, err) in zip(axes, WINDOWS.items(), errors):
+        for ax, (name, img) in zip(ax_row, (('low dose', low), ('denoised', pred), ('full dose', full))):
+            ax.imshow(img, cmap='gray', vmin=lo, vmax=hi)
+            ax.set_title(f'{name} ({win} window)')
+        im = ax_row[3].imshow(err, cmap='RdBu_r', vmin=-200, vmax=200)
+        ax_row[3].set_title(err_name)
+        fig.colorbar(im, ax=ax_row[3], label='HU', shrink=0.8)
+    for ax in axes.flat:
+        ax.axis('off')
+    fig.suptitle(title)
+    fig.savefig(path, dpi=130)
+
+def log_launch(run_dir: Path, mode: str, args, config: dict, gpus: list[int]) -> None:
+    try:
+        commit = subprocess.run(['git', 'describe', '--always', '--dirty', '--abbrev=40', '--exclude=*'],
+                                cwd=Path(__file__).resolve().parent, capture_output=True, text=True,
+                                check=True, timeout=30).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        commit = None
+    entry = {
+        'time': datetime.now().isoformat(timespec='seconds'),
+        'mode': mode,
+        'git_commit': commit,
+        'platform': platform.platform(),
+        'python': platform.python_version(),
+        'torch': torch.__version__,
+        'cuda': torch.version.cuda,
+        'gpus': [torch.cuda.get_device_name(i) for i in gpus],
+        'args': vars(args),
+        'config': config,
+    }
+    with (run_dir / 'launches.jsonl').open('a', encoding='utf-8') as f:
+        f.write(json.dumps(entry) + '\n')
+
+def check_split(cache_dir: Path, run_dir: Path) -> None:
+    saved = run_dir / 'splits.json'
+    if not saved.exists():
+        return
+    old, new = json.loads(saved.read_text()), json.loads((Path(cache_dir) / 'splits.json').read_text())
+    if any(sorted(old[k]) != sorted(new[k]) for k in ('train', 'val', 'test')):
+        raise ValueError(f"{Path(cache_dir) / 'splits.json'} differs from the split this run was trained with "
+                         f'({saved}); copy the run split over the cache split')
+
+def prepare_metrics_csv(path: Path, fields: list[str], start: int, resume: bool) -> None:
+    rows = []
+    if path.exists():
+        with path.open(newline='') as f:
+            rows = list(csv.DictReader(f))
+        if rows and not resume:
+            backup = path.with_name(f"{path.stem}_{datetime.now().strftime('%Y%m%d-%H%M%S')}{path.suffix}")
+            path.rename(backup)
+            log.warning('starting fresh, previous metrics moved to %s', backup)
+            rows = []
+    with path.open('w', newline='') as f:
+        writer = csv.DictWriter(f, fields, restval='', extrasaction='ignore')
+        writer.writeheader()
+        writer.writerows(r for r in rows if int(r['epoch']) < start)
 
 def save_ckpt(path: Path, model, opt, sched, scaler, epoch: int, best: float, args, metrics: dict) -> None:
     torch.save({
