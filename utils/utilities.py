@@ -10,6 +10,8 @@ from pathlib import Path
 from data_utils.ChestLDCT import WIN_MAX, WIN_MIN
 from torch.optim.lr_scheduler import LambdaLR
 
+log = logging.getLogger(__name__)
+
 def str_to_bool(val):
     if isinstance(val, bool):
         return val
@@ -34,6 +36,42 @@ def set_seed(seed: int) -> None:
     np.random.seed(seed)
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
+
+def get_rng_state() -> dict:
+    name, keys, pos, has_gauss, cached = np.random.get_state()
+    return {
+        'python': random.getstate(),
+        'numpy': (name, keys.tolist(), pos, has_gauss, cached),
+        'torch': torch.get_rng_state(),
+        'cuda': torch.cuda.get_rng_state_all() if torch.cuda.is_available() else [],
+    }
+
+def set_rng_state(state: dict | None) -> None:
+    if not state:
+        log.warning('checkpoint has no RNG states, continuing from the initial seed')
+        return
+    random.setstate(state['python'])
+    name, keys, pos, has_gauss, cached = state['numpy']
+    np.random.set_state((name, np.array(keys, dtype=np.uint32), pos, has_gauss, cached))
+    torch.set_rng_state(state['torch'].cpu())
+
+    saved, current = len(state['cuda']), torch.cuda.device_count()
+    for i in range(min(saved, current)):
+        torch.cuda.set_rng_state(state['cuda'][i].cpu(), i)
+    log.info('RNG restored: CPU + %d GPU (checkpoint had %d, this machine has %d)',
+             min(saved, current), saved, current)
+
+def select_gpus(device: torch.device, n_gpus: int | None) -> list[int]:
+    if n_gpus is not None and n_gpus < 1:
+        raise ValueError(f'--n_gpus must be >= 1, got {n_gpus}')
+    if device.type != 'cuda':
+        return []
+    if device.index is not None:
+        return [device.index]
+    available = torch.cuda.device_count()
+    if n_gpus is not None and n_gpus > available:
+        log.warning('--n_gpus %d requested but only %d available', n_gpus, available)
+    return list(range(min(n_gpus or available, available)))
 
 def masked_mean(x: torch.Tensor, m: torch.Tensor) -> torch.Tensor:
     return (x*m).flatten(1).sum(1) / m.flatten(1).sum(1).clamp_min(1.0)
@@ -70,6 +108,7 @@ def save_ckpt(path: Path, model, opt, sched, scaler, epoch: int, best: float, ar
         'opt': opt.state_dict(),
         'sched': sched.state_dict(),
         'scaler': scaler.state_dict(),
+        'rng': get_rng_state(),
         'epoch': epoch,
         'best_psnr': best,
         'args': vars(args),

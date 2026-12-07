@@ -64,8 +64,8 @@ def run_test(model, common: dict, args, config: dict, device, amp: bool, w, out_
     log.info('test (%d slices) | %s', len(test_loader.dataset), ' '.join(f'{k}={v:.4g}' for k, v in test.items()))
     return test
 
-def load_weights(model, path, device) -> None:
-    ck = torch.load(path, map_location=device, weights_only=False)
+def load_weights(model, path) -> None:
+    ck = torch.load(path, map_location='cpu', weights_only=False)
     model.load_state_dict(ck['model'] if isinstance(ck, dict) and 'model' in ck else ck)
 
 def main(args: argparse.Namespace) -> None:
@@ -90,6 +90,11 @@ def main(args: argparse.Namespace) -> None:
         except OSError as e:
             print(f'Error creating directory {path}: {e}')
     best_path, last_path = ckpt_dir / f'{run_name}_best.pt', ckpt_dir / f'{run_name}_last.pt'
+    eval_path = best_path if best_path.exists() else Path(config['model_path'])
+    if args.eval and not eval_path.exists():
+        raise FileNotFoundError(f'--eval: neither {best_path} nor {eval_path} exists')
+    if args.resume and not args.eval and not last_path.exists():
+        raise FileNotFoundError(f'--resume: {last_path} does not exist')
 
     setup_logging(run_dir)
     (run_dir / 'args.json').write_text(json.dumps(vars(args), indent=1))
@@ -97,25 +102,28 @@ def main(args: argparse.Namespace) -> None:
     seed = args.seed
     set_seed(args.seed)
 
+    # Device setup
     device = torch.device(args.device or ('cuda' if torch.cuda.is_available() else 'cpu'))
     amp = args.amp and device.type == 'cuda'
     if device.type == 'cuda':
         torch.backends.cudnn.benchmark = True
-    log.info('run=%s device=%s amp=%s', run_name, device, amp)
-    ###
+    gpus = select_gpus(device, args.n_gpus)
+    log.info('run=%s device=%s gpus=%s amp=%s', run_name, device,
+             [torch.cuda.get_device_name(i) for i in gpus], amp)
+
     cache_dir = Path(args.cache_dir) if args.cache_dir else output_dir / Path(args.config).stem / 'cache_2p5d'
     log.info('cache=%s', cache_dir)
     common = dict(data_root=config['data_root'], cache_dir=cache_dir, n_slices=config['n_slices'], seed=seed)
 
     print('--Base 2.5D Denoiser params count--')
     model = get_model(model_config, device, n_slices=config['n_slices'])
+    net = torch.nn.DataParallel(model, device_ids=gpus) if len(gpus) > 1 else model
     w = gaussian_window(device=device)
 
     if args.eval:
-        ckpt = args.resume or config['model_path']
-        load_weights(model, ckpt, device)
-        log.info('evaluating %s', ckpt)
-        run_test(model, common, args, config, device, amp, w, eval_score_path)
+        load_weights(model, eval_path)
+        log.info('evaluating %s', eval_path)
+        run_test(net, common, args, config, device, amp, w, eval_score_path)
         return
 
     train_loader = get_loader(split='train', batch_size=config['batch_size'], num_workers=args.num_workers,
@@ -129,13 +137,18 @@ def main(args: argparse.Namespace) -> None:
 
     start, best = 1, -math.inf
     if args.resume:
-        ck = torch.load(args.resume, map_location=device, weights_only=False)
+        ck = torch.load(last_path, map_location='cpu', weights_only=False)
         model.load_state_dict(ck['model'])
         opt.load_state_dict(ck['opt'])
         sched.load_state_dict(ck['sched'])
-        scaler.load_state_dict(ck['scaler'])
+
+        if ck['scaler']:
+            scaler.load_state_dict(ck['scaler'])
+        set_rng_state(ck.get('rng'))
         start, best = ck['epoch'] + 1, ck['best_psnr']
-        log.info('resumed from %s at epoch %d (best val PSNR %.3f)', args.resume, ck['epoch'], best)
+
+        log.info('resumed from %s at epoch %d (best val PSNR %.3f)', last_path, ck['epoch'], best)
+        del ck
 
     csv_path = run_dir / 'metrics.csv'
     if not csv_path.exists():
@@ -144,7 +157,7 @@ def main(args: argparse.Namespace) -> None:
 
     # Training
     for epoch in range(start, config['epochs'] + 1):
-        model.train()
+        net.train()
         t0, running = time.time(), 0.0
         
         pbar = tqdm(train_loader, desc=f'Epoch {epoch}/{config['epochs']} [train]', unit='batch', dynamic_ncols=True)
@@ -154,7 +167,7 @@ def main(args: argparse.Namespace) -> None:
             m = b['mask'].to(device, non_blocking=True)
             
             with torch.autocast(device.type, enabled=amp):
-                p = model(x)
+                p = net(x)
             loss = masked_loss(p.float(), y, m, config['loss'])
 
             opt.zero_grad(set_to_none=True)
@@ -176,7 +189,7 @@ def main(args: argparse.Namespace) -> None:
                'train_loss': running / max(len(train_loader), 1), 'time_s': time.time() - t0}
 
         if epoch % args.val_every == 0 or epoch == config['epochs']:
-            val = evaluate(model, val_loader, device, amp, w, desc=f'Epoch {epoch}/{config['epochs']} [val]')
+            val = evaluate(net, val_loader, device, amp, w, desc=f'Epoch {epoch}/{config['epochs']} [val]')
             row.update({f'val_{k}': v for k, v in val.items()})
             if row['val_psnr'] > best:
                 best = row['val_psnr']
@@ -189,8 +202,8 @@ def main(args: argparse.Namespace) -> None:
         log.info('epoch %d | %s', epoch, ' '.join(f'{k}={v:.4g}' for k, v in row.items() if k != 'epoch'))
 
     if best_path.exists():
-        load_weights(model, best_path, device)
-    run_test(model, common, args, config, device, amp, w, eval_score_path)
+        load_weights(model, best_path)
+    run_test(net, common, args, config, device, amp, w, eval_score_path)
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Low-dose CT scans 2.5D Base Denoiser')
@@ -233,6 +246,11 @@ if __name__ == '__main__':
                         type=str,
                         default=None
                     )
+    parser.add_argument('--n_gpus',
+                        type=int,
+                        default=None,
+                        help='number of GPUs to use (default: all available)'
+                    )
     parser.add_argument('--output_dir',
                         dest='output_dir',
                         type=str,
@@ -240,13 +258,13 @@ if __name__ == '__main__':
                         default='./results'
                     )
     parser.add_argument('--resume',
-                        type=str,
-                        default=None
+                        action='store_true',
+                        help='when this flag is given, resumes from <output_dir>/<run_name>/weights/<run_name>_last.pt'
                     )
     parser.add_argument('--eval',
                         action='store_true',
                         default=None,
-                        help='when this flag is given, evaluates given model and exit'
+                        help='when this flag is given, evaluates <run_name>_best.pt (or model_path in config) and exit'
                     )
     parser.add_argument('--comment',
                         type=str,
