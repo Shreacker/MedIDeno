@@ -74,6 +74,9 @@ def main(args: argparse.Namespace) -> None:
     with open(args.config, 'r') as f:
         config = json.loads(f.read())
 
+    if not 1 <= args.accum_steps <= config['batch_size']:
+        raise ValueError(f"--accum_steps must be between 1 and batch_size ({config['batch_size']}), got {args.accum_steps}")
+
     model_config = config['model_config']
     optim_config = config['optim_config']
 
@@ -165,13 +168,16 @@ def main(args: argparse.Namespace) -> None:
             x = b['input'].to(device, non_blocking=True)
             y = b['target'].to(device, non_blocking=True)
             m = b['mask'].to(device, non_blocking=True)
-            
-            with torch.autocast(device.type, enabled=amp):
-                p = net(x)
-            loss = masked_loss(p.float(), y, m, config['loss'])
 
             opt.zero_grad(set_to_none=True)
-            scaler.scale(loss).backward()
+            batch_loss = 0.0
+            for xc, yc, mc in zip(x.chunk(args.accum_steps), y.chunk(args.accum_steps), m.chunk(args.accum_steps)):
+                with torch.autocast(device.type, enabled=amp):
+                    p = net(xc)
+                loss = masked_loss(p.float(), yc, mc, config['loss']) * (xc.shape[0] / x.shape[0])
+                scaler.scale(loss).backward()
+                batch_loss += loss.item()
+
             if optim_config['grad_clip'] > 0:
                 scaler.unscale_(opt)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), optim_config['grad_clip'])
@@ -179,7 +185,7 @@ def main(args: argparse.Namespace) -> None:
             scaler.update()
             sched.step()
 
-            running += loss.item()
+            running += batch_loss
             pbar.set_postfix(loss=f'{running / it:.5f}', lr=f"{opt.param_groups[0]['lr']:.2e}")
             if args.log_every and it % args.log_every == 0:
                 log.info('epoch %d [%d/%d] loss=%.5f lr=%.2e',
@@ -250,6 +256,11 @@ if __name__ == '__main__':
                         type=int,
                         default=None,
                         help='number of GPUs to use (default: all available)'
+                    )
+    parser.add_argument('--accum_steps',
+                        type=int,
+                        default=1,
+                        help='split each batch into this many chunks to save GPU memory (default: 1)'
                     )
     parser.add_argument('--output_dir',
                         dest='output_dir',
