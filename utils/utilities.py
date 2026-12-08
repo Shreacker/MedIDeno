@@ -212,7 +212,18 @@ def prepare_metrics_csv(path: Path, fields: list[str], start: int, resume: bool)
         writer.writeheader()
         writer.writerows(r for r in rows if int(r['epoch']) < start)
 
-def save_ckpt(path: Path, model, opt, sched, scaler, epoch: int, best: float, args, metrics: dict) -> None:
+def restore_stale(ck: dict, best_path: Path, val_every: int) -> int:
+    if 'stale' in ck:
+        return ck['stale']
+    if not best_path.exists():
+        return 0
+    best_ck = torch.load(best_path, map_location='cpu', weights_only=False)
+    if best_ck['best_psnr'] != ck['best_psnr']:
+        log.warning('%s does not match the resumed checkpoint, early stopping count starts at 0', best_path)
+        return 0
+    return ck['epoch'] // val_every - best_ck['epoch'] // val_every
+
+def save_ckpt(path: Path, model, opt, sched, scaler, epoch: int, best: float, stale: int, args, metrics: dict) -> None:
     torch.save({
         'model': model.state_dict(),
         'opt': opt.state_dict(),
@@ -221,6 +232,8 @@ def save_ckpt(path: Path, model, opt, sched, scaler, epoch: int, best: float, ar
         'rng': get_rng_state(),
         'epoch': epoch,
         'best_psnr': best,
+        ###
+        'stale': stale,
         'args': vars(args),
         'metrics': metrics,
     }, path)

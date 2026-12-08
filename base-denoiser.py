@@ -188,7 +188,8 @@ def main(args: argparse.Namespace) -> None:
     scaler = torch.amp.GradScaler(device.type, enabled=amp)
 
     # Resume training
-    start, best = 1, -math.inf
+    start, best, stale = 1, -math.inf, 0
+    patience = config.get('max_patience', 10)
     if args.resume:
         ck = torch.load(last_path, map_location='cpu', weights_only=False)
         model.load_state_dict(ck['model'])
@@ -199,8 +200,10 @@ def main(args: argparse.Namespace) -> None:
             scaler.load_state_dict(ck['scaler'])
         set_rng_state(ck.get('rng'))
         start, best = ck['epoch'] + 1, ck['best_psnr']
+        stale = restore_stale(ck, best_path, args.val_every)
 
-        log.info('resumed from %s at epoch %d (best val PSNR %.3f)', last_path, ck['epoch'], best)
+        log.info('resumed from %s at epoch %d (best val PSNR %.3f, no improvement %d/%d)',
+                 last_path, ck['epoch'], best, stale, patience)
         del ck
 
     csv_path = run_dir / 'metrics.csv'
@@ -208,6 +211,10 @@ def main(args: argparse.Namespace) -> None:
 
     # Training
     for epoch in range(start, config['epochs'] + 1):
+        if patience > 0 and stale >= patience:
+            log.info('early stopping after epoch %d: no val PSNR improvement in %d validations (best %.3f)',
+                     epoch - 1, stale, best)
+            break
         net.train()
         t0, running = time.time(), 0.0
         grad_norms, skipped = [], 0
@@ -264,12 +271,15 @@ def main(args: argparse.Namespace) -> None:
             if not math.isfinite(row['val_loss']):
                 raise FloatingPointError(f'non-finite validation loss at epoch {epoch}')
             if row['val_psnr'] > best:
-                best = row['val_psnr']
-                save_ckpt(best_path, model, opt, sched, scaler, epoch, best, args, row)
+                best, stale = row['val_psnr'], 0
+                save_ckpt(best_path, model, opt, sched, scaler, epoch, best, stale, args, row)
                 log.info('new best val PSNR %.3f -> %s', best, best_path)
+            else:
+                stale += 1
+                log.info('no improvement %d/%d (best val PSNR %.3f)', stale, patience, best)
 
         row['gpu_mem_gb'] = max((torch.cuda.max_memory_allocated(i) for i in gpus), default=0) / 1024**3
-        save_ckpt(last_path, model, opt, sched, scaler, epoch, best, args, row)
+        save_ckpt(last_path, model, opt, sched, scaler, epoch, best, stale, args, row)
 
         with csv_path.open('a', newline='') as f:
             csv.DictWriter(f, CSV_FIELDS, restval='').writerow(row)
