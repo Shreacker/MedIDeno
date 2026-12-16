@@ -18,15 +18,17 @@ from tqdm.contrib.logging import logging_redirect_tqdm
 
 from data_utils.ChestLDCT import get_loader
 from utils.utilities import *
+from policynet.augment import augment_centre
 
 log = logging.getLogger('base-denoiser')
 CSV_FIELDS = ['epoch', 'lr', 'train_loss', 'time_s',
               'grad_norm_mean', 'grad_norm_max', 'loss_scale', 'skipped_steps', 'gpu_mem_gb',
               'val_loss', 'val_psnr', 'val_ssim', 'val_rmse_hu',
-              'val_ldct_psnr', 'val_ldct_ssim', 'val_ldct_rmse_hu']
+              'val_ldct_psnr', 'val_ldct_ssim', 'val_ldct_rmse_hu',
+              'val_aug_psnr', 'val_aug_ssim', 'val_aug_rmse_hu', 'val_aug_ldct_psnr', 'val_robust_psnr']
 
 @torch.no_grad()
-def evaluate(model, loader, device, amp: bool, w, loss: str, desc: str='eval', rows: list | None=None) -> dict:
+def evaluate(model, loader, device, amp: bool, w, loss: str, desc: str='eval', rows: list | None=None, augment=None) -> dict:
     model.eval()
     sums, n = {}, 0
     
@@ -35,12 +37,14 @@ def evaluate(model, loader, device, amp: bool, w, loss: str, desc: str='eval', r
         x = b['input'].to(device, non_blocking=True)
         y = b['target'].to(device, non_blocking=True)
         m = b['mask'].to(device, non_blocking=True)
+
+        if augment is not None:
+            x = augment(x, m)
     
         with torch.autocast(device.type, enabled=amp):
             p = model(x)
         c = x.shape[1] // 2
-    
-        ###
+
         d = p.float() - y
         sums['loss'] = sums.get('loss', 0.0) + masked_mean(d.abs() if loss == 'l1' else d.pow(2), m).sum().item()
         table = {}
@@ -67,7 +71,6 @@ def eval_loader(loader: DataLoader, max_items: int, batch_size: int, num_workers
     return DataLoader(ds, batch_size=batch_size, shuffle=False, num_workers=num_workers,
                       pin_memory=torch.cuda.is_available(), persistent_workers=num_workers > 0)
 
-###
 @torch.no_grad()
 def save_test_images(model, dataset, rows: list[dict], device, amp: bool, out_dir: Path) -> None:
     model.eval()
@@ -90,7 +93,6 @@ def save_test_images(model, dataset, rows: list[dict], device, amp: bool, out_di
 def run_test(model, common: dict, args, config: dict, device, amp: bool, w, out_path: Path) -> dict:
     test_loader = eval_loader(get_loader(split='test', num_workers=0, **common),
                               0, config['val_batch_size'], args.num_workers)
-    ###
     run_dir = out_path.parent
     check_split(common['cache_dir'], run_dir)
     rows = []
@@ -136,6 +138,8 @@ def main(args: argparse.Namespace) -> None:
         except OSError as e:
             print(f'Error creating directory {path}: {e}')
     best_path, last_path = ckpt_dir / f'{run_name}_best.pt', ckpt_dir / f'{run_name}_last.pt'
+    robust_path = ckpt_dir / f'{run_name}_best_robust.pt'
+    aug = args.aug_prob > 0
     eval_path = best_path if best_path.exists() else Path(config['model_path'])
     if args.eval and not eval_path.exists():
         raise FileNotFoundError(f'--eval: neither {best_path} nor {eval_path} exists')
@@ -189,6 +193,7 @@ def main(args: argparse.Namespace) -> None:
 
     # Resume training
     start, best, stale = 1, -math.inf, 0
+    best_robust = -math.inf
     patience = config.get('max_patience', 10)
     if args.resume:
         ck = torch.load(last_path, map_location='cpu', weights_only=False)
@@ -201,6 +206,10 @@ def main(args: argparse.Namespace) -> None:
         set_rng_state(ck.get('rng'))
         start, best = ck['epoch'] + 1, ck['best_psnr']
         stale = restore_stale(ck, best_path, args.val_every)
+        best_robust = ck.get('best_robust', -math.inf)
+        if aug and 'best_robust' not in ck:
+            stale = 0
+            log.info('augmentation starts at epoch %d, early stopping now follows val_robust_psnr', start)
 
         log.info('resumed from %s at epoch %d (best val PSNR %.3f, no improvement %d/%d)',
                  last_path, ck['epoch'], best, stale, patience)
@@ -208,6 +217,16 @@ def main(args: argparse.Namespace) -> None:
 
     csv_path = run_dir / 'metrics.csv'
     prepare_metrics_csv(csv_path, CSV_FIELDS, start, args.resume)
+
+    def denoise_fn(inp):
+        with torch.autocast(device.type, enabled=amp):
+            return net(inp)
+
+    def make_aug(gen=None):
+        return lambda xb, mb: augment_centre(xb, mb, args.aug_prob, args.aug_max_tools, args.aug_self_prob,
+                                             denoise_fn, gen)
+
+    train_aug = make_aug()
 
     # Training
     for epoch in range(start, config['epochs'] + 1):
@@ -227,6 +246,9 @@ def main(args: argparse.Namespace) -> None:
             y = b['target'].to(device, non_blocking=True)
             m = b['mask'].to(device, non_blocking=True)
 
+            if aug:
+                x = train_aug(x, m)
+
             opt.zero_grad(set_to_none=True)
             batch_loss = 0.0
             for xc, yc, mc in zip(x.chunk(args.accum_steps), y.chunk(args.accum_steps), m.chunk(args.accum_steps)):
@@ -236,7 +258,6 @@ def main(args: argparse.Namespace) -> None:
                 scaler.scale(loss).backward()
                 batch_loss += loss.item()
 
-            ###
             scaler.unscale_(opt)
             clip = optim_config['grad_clip'] if optim_config['grad_clip'] > 0 else math.inf
             grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), clip).item()
@@ -270,22 +291,42 @@ def main(args: argparse.Namespace) -> None:
 
             if not math.isfinite(row['val_loss']):
                 raise FloatingPointError(f'non-finite validation loss at epoch {epoch}')
+            if aug:
+                val_aug = evaluate(net, val_loader, device, amp, w, config['loss'],
+                                   desc=f'Epoch {epoch}/{config['epochs']} [val aug]',
+                                   augment=make_aug(torch.Generator().manual_seed(seed)))
+                row.update({f'val_aug_{k}': v for k, v in val_aug.items()})
+                row['val_robust_psnr'] = (row['val_psnr'] + row['val_aug_psnr']) / 2
             if row['val_psnr'] > best:
-                best, stale = row['val_psnr'], 0
-                save_ckpt(best_path, model, opt, sched, scaler, epoch, best, stale, args, row)
+                best = row['val_psnr']
+                if not aug:
+                    stale = 0
+                save_ckpt(best_path, model, opt, sched, scaler, epoch, best, stale, args, row,
+                          {'best_robust': best_robust})
                 log.info('new best val PSNR %.3f -> %s', best, best_path)
-            else:
+            elif not aug:
                 stale += 1
                 log.info('no improvement %d/%d (best val PSNR %.3f)', stale, patience, best)
+            
+            if aug and row['val_robust_psnr'] > best_robust:
+                best_robust, stale = row['val_robust_psnr'], 0
+                save_ckpt(robust_path, model, opt, sched, scaler, epoch, best, stale, args, row,
+                          {'best_robust': best_robust})
+                log.info('new best val robust PSNR %.3f -> %s', best_robust, robust_path)
+            elif aug:
+                stale += 1
+                log.info('no robust improvement %d/%d (best val robust PSNR %.3f)', stale, patience, best_robust)
 
         row['gpu_mem_gb'] = max((torch.cuda.max_memory_allocated(i) for i in gpus), default=0) / 1024**3
-        save_ckpt(last_path, model, opt, sched, scaler, epoch, best, stale, args, row)
+        save_ckpt(last_path, model, opt, sched, scaler, epoch, best, stale, args, row, {'best_robust': best_robust})
 
         with csv_path.open('a', newline='') as f:
             csv.DictWriter(f, CSV_FIELDS, restval='').writerow(row)
         log.info('epoch %d | %s', epoch, ' '.join(f'{k}={v:.4g}' for k, v in row.items() if k != 'epoch'))
 
-    if best_path.exists():
+    if aug and robust_path.exists():
+        load_weights(model, robust_path)
+    elif best_path.exists():
         load_weights(model, best_path)
     run_test(net, common, args, config, device, amp, w, eval_score_path)
 
@@ -354,6 +395,21 @@ if __name__ == '__main__':
                         action='store_true',
                         default=None,
                         help='when this flag is given, evaluates <run_name>_best.pt (or model_path in config) and exit'
+                    )
+    parser.add_argument('--aug_prob',
+                        type=float,
+                        default=0.0,
+                        help='probability that a training sample gets its centre slice processed by random RL tools (default: 0, off)'
+                    )
+    parser.add_argument('--aug_self_prob',
+                        type=float,
+                        default=0.3,
+                        help='probability that an augmented centre slice is first replaced by the denoiser output (default: 0.3)'
+                    )
+    parser.add_argument('--aug_max_tools',
+                        type=int,
+                        default=2,
+                        help='maximum number of tools chained in one augmentation (default: 2)'
                     )
     parser.add_argument('--comment',
                         type=str,
