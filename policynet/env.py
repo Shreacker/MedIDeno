@@ -4,10 +4,11 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as F
 
-from policynet.actions import step as apply_actions, estimate_sigma, neighbors, N_ACTIONS, STOP
+from policynet.actions import step as apply_actions, estimate_sigma, guide, make_context, N_ACTIONS, STOP, DEN_SLICES
 from utils.utilities import ssim_map, gaussian_window, masked_mean, get_model
 
 SIGMA_OBS_SCALE = 2000.0 / 40.0
+MIN_BODY_PX = 256
 PREWITT =torch.tensor([[1.0, 0.0, -1.0], [1.0, 0.0, -1.0], [1.0, 0.0, -1.0]]) / 3.0
 
 @dataclass
@@ -60,10 +61,10 @@ class CTDenoiseEnv:
 
     @property
     def obs_channels(self) -> int:
-        return self.ctx.shape[1] + 3
+        return DEN_SLICES + 3
 
     def _quality(self, x: torch.Tensor) -> dict:
-        m = self.mask
+        m = self.rmask
         q = {'mse': masked_mean((x - self.y) ** 2, m)}
         if self.cfg.w_ssim:
             q['ssim'] = masked_mean(ssim_map(x, self.y, self.w), m)
@@ -86,16 +87,23 @@ class CTDenoiseEnv:
 
     @torch.no_grad()
     def reset(self, batch: dict) -> dict:
-        self.ctx = batch['input'].to(self.device, non_blocking=True).float()
+        full = batch['input'].to(self.device, non_blocking=True).float()
         self.y = batch['target'].to(self.device, non_blocking=True).float()
         self.mask = batch['mask'].to(self.device, non_blocking=True).float()
+        self.rmask = self.mask
+        if 'body' in batch:
+            body = batch['body'].to(self.device, non_blocking=True).float()
+            ok = body.flatten(1).sum(1) >= MIN_BODY_PX
+            self.rmask = torch.where(ok.view(-1, 1, 1, 1), body, self.mask)
+        self.cx = make_context(full, self.mask, self.model)
+        self.ctx = self.cx.ctx
         B, c = self.ctx.shape[0], self.ctx.shape[1] // 2
         self.x0 = self.ctx[:, c:c + 1].clone()
         self.x = self.x0.clone()
         self.done = torch.zeros(B, dtype=torch.bool, device=self.device)
         self.history = torch.full((B, self.max_steps), self.pad_action, dtype=torch.long, device=self.device)
-        self.nbr = neighbors(self.ctx)
-        self.sigma = estimate_sigma(self.x)
+        self.g = guide(self.x)
+        self.sigma = estimate_sigma(self.x, self.g)
         self.q0 = self.q = self._quality(self.x)
         self.t = 0
 
@@ -121,12 +129,13 @@ class CTDenoiseEnv:
         a = a.to(self.device).view(-1).long()
         live = ~self.done
         active = (live & (a != STOP)).float()
-        x_new, done_new = apply_actions(self.x, self.ctx, self.mask, a, self.done, self.model, self.nbr)
+        x_new, done_new = apply_actions(self.x, self.cx, a, self.done, self.model, self.g, self.sigma)
         q_new = self._quality(x_new)
         reward, parts = self._reward(q_new, active)
         self.history[live, self.t] = a[live]
         self.x, self.done, self.q, self.parts = x_new, done_new, q_new, parts
-        self.sigma = estimate_sigma(self.x)
+        self.g = guide(self.x)
+        self.sigma = estimate_sigma(self.x, self.g)
         self.t += 1
         over = bool(self.done.all()) or self.t >= self.max_steps
         info = {f'r_{k}': v.mean().item() for k, v in parts.items()}
@@ -137,7 +146,7 @@ class CTDenoiseEnv:
 
     def metrics(self) -> dict:
         mse = self.q['mse'].clamp_min(1e-12)
-        ssim = self.q['ssim'] if 'ssim' in self.q else masked_mean(ssim_map(self.x, self.y, self.w), self.mask)
+        ssim = self.q['ssim'] if 'ssim' in self.q else masked_mean(ssim_map(self.x, self.y, self.w), self.rmask)
 
         return {
             'psnr': (10 * torch.log10(1.0 / mse)).mean().item(),

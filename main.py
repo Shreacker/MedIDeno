@@ -184,12 +184,16 @@ def main(args: argparse.Namespace) -> None:
     log_launch(run_dir, 'eval' if args.eval else 'resume' if args.resume else 'train', args, config, gpus)
 
     cache_dir = Path(args.cache_dir or config['cache_dir'])
-    common = dict(data_root=config['data_root'], cache_dir=cache_dir, n_slices=config['n_slices'], seed=args.seed)
+    common = dict(data_root=config['data_root'],
+                  cache_dir=cache_dir,
+                  n_slices=config['n_slices'],
+                  seed=args.seed,
+                  body_mask=True)
 
     denoiser = load_denoiser(config['denoiser_config'], config['denoiser_ckpt'], device, amp)
     log.info('base denoiser loaded from %s', config['denoiser_ckpt'])
     env = CTDenoiseEnv(denoiser, env_cfg['max_steps'], RewardConfig(**env_cfg['reward']), device=device)
-    policy = PolicyNet(config['n_slices'] + 3, N_ACTIONS, env_cfg['max_steps'], **pol_cfg).to(device)
+    policy = PolicyNet(env.obs_channels, N_ACTIONS, env_cfg['max_steps'], **pol_cfg).to(device)
     log.info('policy params: %d', sum(p.numel() for p in policy.parameters()))
 
     if args.eval:

@@ -1,6 +1,6 @@
 import torch
 
-from policynet.actions import ACTIONS, step
+from policynet.actions import ACTIONS, step, make_context
 
 AUG_TOOLS = torch.tensor([k for k, (n, _) in enumerate(ACTIONS) if n not in ('stop', 'denoiser')])
 
@@ -26,10 +26,11 @@ def augment_centre(ctx: torch.Tensor, mask: torch.Tensor, p: float, max_tools: i
             xs[u] = torch.where(ms[u] > 0, (1 - alpha[u]) * xs[u] + alpha[u] * y, xs[u])
 
     n_tools = torch.randint(1, max_tools + 1, (n,), generator=gen)
+    cx = make_context(cs, ms)
     for j in range(max_tools):
         a = AUG_TOOLS[torch.randint(len(AUG_TOOLS), (n,), generator=gen)]
         done = (n_tools <= j).to(dev)
-        xs, _ = step(xs, cs, ms, a.to(dev), done=done)
+        xs, _ = step(xs, cx, a.to(dev), done=done)
 
     out = ctx.clone()
     out[idx, c:c + 1] = xs
