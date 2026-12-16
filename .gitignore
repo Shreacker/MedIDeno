@@ -6,6 +6,7 @@ checkpoints/
 results/
 data/
 *.ipynb
+test.*
 
 policynet/test*.py
 
