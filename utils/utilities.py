@@ -223,7 +223,8 @@ def restore_stale(ck: dict, best_path: Path, val_every: int) -> int:
         return 0
     return ck['epoch'] // val_every - best_ck['epoch'] // val_every
 
-def save_ckpt(path: Path, model, opt, sched, scaler, epoch: int, best: float, stale: int, args, metrics: dict) -> None:
+def save_ckpt(path: Path, model, opt, sched, scaler, epoch: int, best: float, stale: int, args, metrics: dict,
+              extra: dict | None=None) -> None:
     torch.save({
         'model': model.state_dict(),
         'opt': opt.state_dict(),
@@ -232,10 +233,10 @@ def save_ckpt(path: Path, model, opt, sched, scaler, epoch: int, best: float, st
         'rng': get_rng_state(),
         'epoch': epoch,
         'best_psnr': best,
-        ###
         'stale': stale,
         'args': vars(args),
         'metrics': metrics,
+        **(extra or {}),
     }, path)
 
 def get_model(m_args: dict, device, n_slices: int | None=None) -> torch.nn.Module:
