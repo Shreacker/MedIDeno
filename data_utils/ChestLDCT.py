@@ -8,6 +8,7 @@ from dataclasses import dataclass, asdict
 
 import numpy as np
 import pandas as pd
+import scipy.ndimage as ndi
 import torch
 from torch.utils.data import Dataset, DataLoader
 from pydicom import dcmread
@@ -23,6 +24,18 @@ FOV_HU = -1024.0
 def hu_to_unit(hu):
     return (np.clip(hu, WIN_MIN, WIN_MAX) - WIN_MIN) / (WIN_MAX - WIN_MIN)
 
+def compute_body_mask(hu_2d: np.ndarray, thresh_hu: float=-500.0) -> np.ndarray:
+    fg = ndi.binary_fill_holes(hu_2d > thresh_hu)
+    lbl, n_comp = ndi.label(fg)
+    if n_comp > 0:
+        sizes = ndi.sum(fg, lbl, range(1, n_comp + 1))
+        body = lbl == (int(np.argmax(sizes)) + 1)
+    else:
+        body = hu_2d > FOV_HU
+    body = ndi.binary_closing(body, structure=np.ones((5, 5), dtype=bool))
+
+    return ndi.binary_fill_holes(body).astype(np.float32)
+
 def _rescale(ds) -> tuple[float, float]:
     return float(getattr(ds, 'RescaleSlope', 1.0)), float(getattr(ds, 'RescaleIntercept', 0.0))
 
@@ -37,13 +50,15 @@ class Dataset_ChestLDCT(Dataset):
             fg_prob: float=0.9,
             fg_hu: float=-500.0,
             kernels: Optional[Sequence[str]]=None,
-            manufacturers: Optional[Sequence[str]]=None
+            manufacturers: Optional[Sequence[str]]=None,
+            body_mask: bool=False
     ):
         assert n_slices % 2 == 1, 'n_slices must be odd'
         self.cache = Path(cache_dir)
         self.k = n_slices // 2
         self.patch, self.augment = patch_size, augment
         self.fg_prob, self.fg_hu = fg_prob, fg_hu
+        self.body_mask = body_mask
 
         def keep(value: str, allowed):
             return allowed is None or any(a.lower() in value.lower() for a in allowed)
@@ -98,16 +113,20 @@ class Dataset_ChestLDCT(Dataset):
         zz = np.clip(np.arange(z - self.k, z + self.k + 1), 0, low.shape[0] - 1)
 
         tgt = np.asarray(full[z])
+        body = compute_body_mask(tgt)[None] if self.body_mask else None
         if self.patch is not None:
             y0, x0 = self._crop_origin(tgt)
             y1, x1 = y0 + self.patch, x0 + self.patch
             inp = np.asarray(low[zz, y0:y1, x0:x1])
             tgt = tgt[y0:y1, x0:x1]
+            body = body[:, y0:y1, x0:x1] if body is not None else None
         else:
             y0 = x0 = 0
             inp = np.asarray(low[zz])
 
         mask = (inp[self.k] > FOV_HU)[None].astype(np.float32)
+        if body is not None:
+            mask = np.concatenate([mask, body * mask])
         inp = self.normalize(inp.astype(np.float32))
         tgt = self.normalize(tgt.astype(np.float32))[None]
 
@@ -122,14 +141,18 @@ class Dataset_ChestLDCT(Dataset):
             k = torch.randint(0, 4, (1,)).item()
             inp, tgt, mask = np.rot90(inp, k, (1, 2)), np.rot90(tgt, k, (1, 2)), np.rot90(mask, k, (1, 2))
 
-        return {
+        out = {
             'input': torch.from_numpy(np.ascontiguousarray(inp)),
             'target': torch.from_numpy(np.ascontiguousarray(tgt)),
-            'mask': torch.from_numpy(np.ascontiguousarray(mask)),
+            'mask': torch.from_numpy(np.ascontiguousarray(mask[:1])),
             'patient_id': self.pids[p],
             'slice_idx': z,
             'origin': torch.tensor([y0, x0])
         }
+        if self.body_mask:
+            out['body'] = torch.from_numpy(np.ascontiguousarray(mask[1:]))
+
+        return out
 
 @dataclass
 class PatientRecord:
@@ -212,7 +235,6 @@ def load_series(series_dir: str | os.PathLike) -> tuple[np.ndarray, np.ndarray, 
     }
     return vol, z, meta
 
-###
 def _pair_by_z(z_full: np.ndarray, z_low: np.ndarray, tol: float) -> tuple[np.ndarray, np.ndarray]:
     j = np.searchsorted(z_low, z_full)
     j = np.clip(j, 1, len(z_low) - 1) if len(z_low) > 1 else np.zeros_like(j)
@@ -280,7 +302,6 @@ def build_cache(
 
     return done
 
-###
 def _patient_info(patient_ids: Sequence[str], metadata_csv: str | os.PathLike, n_age_bins: int):
     meta = pd.read_csv(metadata_csv, usecols=['PatientID', 'PatientSex', 'PatientAge'], dtype=str)
     meta = meta.drop_duplicates('PatientID').set_index('PatientID').reindex(list(patient_ids))
@@ -295,7 +316,6 @@ def _patient_info(patient_ids: Sequence[str], metadata_csv: str | os.PathLike, n
 
     return info
 
-###
 def _largest_remainder(ideal: np.ndarray) -> np.ndarray:
     out = np.floor(ideal).astype(int)
     rest = int(round(ideal.sum())) - out.sum()
@@ -303,7 +323,6 @@ def _largest_remainder(ideal: np.ndarray) -> np.ndarray:
 
     return out
 
-###
 def split_patients(
         patient_ids: Sequence[str],
         ratios=(0.8, 0.1, 0.1),
@@ -358,7 +377,6 @@ def split_patients(
 
     return splits
 
-###
 def _check_disjoint(splits: dict[str, list[str]]) -> None:
     names = list(splits)
     for i, a in enumerate(names):
