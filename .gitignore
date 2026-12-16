@@ -7,4 +7,6 @@ results/
 data/
 *.ipynb
 
+policynet/test*.py
+
 CLAUDE.md
