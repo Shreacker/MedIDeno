@@ -241,7 +241,8 @@ def save_ckpt(path: Path, model, opt, sched, scaler, epoch: int, best: float, st
 
 def get_model(m_args: dict, device, n_slices: int | None=None) -> torch.nn.Module:
     from models.resunet import ResUNetDenoiser
-    models = {'resunet': ResUNetDenoiser}
+    from models.iqa import MultiHeadIQA
+    models = {'resunet': ResUNetDenoiser, 'iqa': MultiHeadIQA}
 
     arch = m_args['architecture']
     if arch.lower() not in models:
