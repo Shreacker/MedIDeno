@@ -57,7 +57,7 @@ def prepare_candidates(config: dict, args, common: dict, cand_dir: Path, device,
         return
     cand_dir.mkdir(parents=True, exist_ok=True)
     denoiser = load_denoiser(config['denoiser_config'], config['denoiser_ckpt'], device, amp)
-    scorer = FourHeadScorer(device, config['lpips_net'])
+    scorer = FourHeadScorer(device, config['lpips_net'], config.get('lpips_dir'))
     log.info('building candidates with %s -> %s', config['denoiser_ckpt'], cand_dir)
     counts = {}
     for split, stride in splits:

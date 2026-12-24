@@ -1,4 +1,6 @@
 import math
+import warnings
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -95,12 +97,22 @@ class FSIMMetric(nn.Module):
         return ((s_pc * s_g * pc_m).flatten(1).sum(1) / pc_m.flatten(1).sum(1).clamp_min(1e-8)).clamp(0.0, 1.0)
 
 class FourHeadScorer(nn.Module):
-    def __init__(self, device, lpips_net: str='alex'):
+    def __init__(self, device, lpips_net: str='alex', weights_dir: str | Path | None=None):
         super().__init__()
         import lpips
         self.w = gaussian_window(device=device)
         self.fsim = FSIMMetric().to(device)
-        self.lpips_fn = lpips.LPIPS(net=lpips_net, verbose=False).to(device).eval().requires_grad_(False)
+        prev = torch.hub.get_dir()
+        if weights_dir is not None:
+            Path(weights_dir).mkdir(parents=True, exist_ok=True)
+            torch.hub.set_dir(str(weights_dir))
+        try:
+            with warnings.catch_warnings():
+                warnings.filterwarnings('ignore', category=UserWarning, module='torchvision.models._utils')
+                self.lpips_fn = lpips.LPIPS(net=lpips_net, verbose=False)
+        finally:
+            torch.hub.set_dir(prev)
+        self.lpips_fn = self.lpips_fn.to(device).eval().requires_grad_(False)
 
     @torch.no_grad()
     def forward(self, cands: torch.Tensor, target: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
