@@ -11,3 +11,5 @@ test.*
 policynet/test*.py
 
 CLAUDE.md
+GRADER.md
+PPO.md
