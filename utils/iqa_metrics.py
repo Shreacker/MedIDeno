@@ -109,9 +109,11 @@ class FourHeadScorer(nn.Module):
         try:
             with warnings.catch_warnings():
                 warnings.filterwarnings('ignore', category=UserWarning, module='torchvision.models._utils')
-                self.lpips_fn = lpips.LPIPS(net=lpips_net, verbose=False)
+                self.lpips_fn = lpips.LPIPS(pretrained=False, net=lpips_net, verbose=False)
         finally:
             torch.hub.set_dir(prev)
+        lin = Path(lpips.__file__).parent / 'weights' / 'v0.1' / f'{lpips_net}.pth'
+        self.lpips_fn.load_state_dict(torch.load(lin, map_location='cpu', weights_only=False), strict=False)
         self.lpips_fn = self.lpips_fn.to(device).eval().requires_grad_(False)
 
     @torch.no_grad()
