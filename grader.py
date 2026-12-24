@@ -55,10 +55,17 @@ def prepare_candidates(config: dict, args, common: dict, cand_dir: Path, device,
     if not args.rebuild and all((cand_dir / f'labels_{s}.npz').exists() for s, _ in splits):
         log.info('candidates ready at %s', cand_dir)
         return
+    
+    root = next((p for p in (cand_dir, *cand_dir.parents) if p.exists()), Path('.'))
+    if not os.access(root, os.W_OK):
+        raise PermissionError(f'{cand_dir} is incomplete (or --rebuild was given) but {root} is read-only; '
+                              'build the candidates on a writable disk first')
+    
     cand_dir.mkdir(parents=True, exist_ok=True)
     denoiser = load_denoiser(config['denoiser_config'], config['denoiser_ckpt'], device, amp)
     scorer = FourHeadScorer(device, config['lpips_net'], config.get('lpips_dir'))
     log.info('building candidates with %s -> %s', config['denoiser_ckpt'], cand_dir)
+    
     counts = {}
     for split, stride in splits:
         ds = get_loader(split=split, num_workers=0, patch_size=None, augment=False, **common).dataset
@@ -66,8 +73,10 @@ def prepare_candidates(config: dict, args, common: dict, cand_dir: Path, device,
                                   device, stride, config['z_margin'], config['bbox_margin'], config['crop_size'],
                                   config['build_batch_size'], args.num_workers, args.rebuild)
         counts[split] = int(len(np.load(labels)['names']))
+    
     (cand_dir / 'build_meta.json').write_text(json.dumps({**candidate_settings(config), 'counts': counts,
                                                           'denoiser_ckpt': config['denoiser_ckpt']}, indent=1))
+    shutil.copyfile(Path(common['cache_dir']) / 'splits.json', cand_dir / 'splits.json')
     del denoiser, scorer
     if device.type == 'cuda':
         torch.cuda.empty_cache()
@@ -167,7 +176,6 @@ def main(args: argparse.Namespace) -> None:
     if not args.eval:
         prepare_candidates(config, args, common, cand_dir, device, amp)
     check_split(cache_dir, cand_dir)
-    shutil.copyfile(cache_dir / 'splits.json', cand_dir / 'splits.json')
     check_split(cache_dir, run_dir)
     shutil.copyfile(cache_dir / 'splits.json', run_dir / 'splits.json')
     if args.build_only:
