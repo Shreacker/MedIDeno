@@ -6,6 +6,16 @@ checkpoints/
 results/
 data/
 *.ipynb
+.commandcode/
+
+# datasets & weights (keep local, never commit)
+ldct_and_projection_data/
+metadata/
+weights/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
 
 policynet/test*.py
 
