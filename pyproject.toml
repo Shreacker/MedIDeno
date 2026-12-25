@@ -1,0 +1,25 @@
+[project]
+name = "medideno"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "lpips>=0.1.4",
+    "matplotlib>=3.11.2",
+    "numpy>=2.5.5",
+    "pandas>=3.1.2",
+    "pillow>=13.0.0",
+    "pydicom>=3.0.2",
+    "scipy>=1.18.1",
+    "torch>=2.5",
+    "torchvision>=0.20",
+    "tqdm>=4.70.2",
+]
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu128" }
+torchvision = { index = "pytorch-cu128" }
