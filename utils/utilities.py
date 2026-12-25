@@ -32,12 +32,21 @@ def str_to_bool(val):
         return False
     raise ValueError(f'Invalid truth value {val}.')
 
+class TqdmHandler(logging.Handler):
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            from tqdm.auto import tqdm
+            tqdm.write(self.format(record), file=sys.stdout)
+        except Exception:
+            self.handleError(record)
+
 def setup_logging(run_dir: Path) -> None:
     fmt = logging.Formatter('%(asctime)s %(levelname)s %(name)s: %(message)s', '%Y-%m-%d %H:%M:%S')
     root = logging.getLogger()
     root.setLevel(logging.INFO)
     root.handlers.clear()
-    for h in (logging.StreamHandler(sys.stdout), logging.FileHandler(run_dir / 'train.log', encoding='utf-8')):
+
+    for h in (TqdmHandler(), logging.FileHandler(run_dir / 'train.log', encoding='utf-8')):
         h.setFormatter(fmt)
         root.addHandler(h)
 
@@ -241,7 +250,8 @@ def save_ckpt(path: Path, model, opt, sched, scaler, epoch: int, best: float, st
 
 def get_model(m_args: dict, device, n_slices: int | None=None) -> torch.nn.Module:
     from models.resunet import ResUNetDenoiser
-    models = {'resunet': ResUNetDenoiser}
+    from models.iqa import MultiHeadIQA
+    models = {'resunet': ResUNetDenoiser, 'iqa': MultiHeadIQA}
 
     arch = m_args['architecture']
     if arch.lower() not in models:

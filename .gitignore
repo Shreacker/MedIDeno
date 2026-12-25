@@ -5,8 +5,7 @@ __pycache__/
 checkpoints/
 results/
 data/
-*.ipynb
-.commandcode/
+*.ipynb
 
 # datasets & weights (keep local, never commit)
 ldct_and_projection_data/
@@ -16,7 +15,10 @@ weights/
 *.pth
 *.ckpt
 *.safetensors
+test.*
 
 policynet/test*.py
 
 CLAUDE.md
+GRADER.md
+PPO.md

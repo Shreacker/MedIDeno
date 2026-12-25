@@ -1,0 +1,4 @@
+- For long-running jobs, prefers estimating runtime first; if estimated over 2 hours, generate only the cache locally and upload it to Kaggle to continue there, rather than running the full pipeline locally. Confidence: 0.8
+- Prefers datasets and model weights gitignored and kept local, not committed to the repo. Confidence: 0.8
+- On his local machine, training must run with `--no-amp`; do not use AMP there. Confidence: 0.9
+- For Kaggle training notebooks, clone his GitHub repo and run from the clone, leaving Kaggle dataset/directory paths blank for him to fill in. Confidence: 0.8
