@@ -127,9 +127,11 @@ class FourHeadScorer(nn.Module):
                             (1.0 - lp).clamp(0.0, 1.0)], dim=-1)
 
 class IQARankingLoss(nn.Module):
-    def __init__(self, huber_delta: float=0.05, lambda_rank: float=1.0):
+    def __init__(self, huber_delta: float=0.05, lambda_rank: float=1.0, rank_margin: float | list[float]=0.0):
         super().__init__()
         self.huber_delta, self.lambda_rank = huber_delta, lambda_rank
+        self.rank_margin = ([float(rank_margin)] if isinstance(rank_margin, (int, float))
+                            else [float(m) for m in rank_margin])
 
     def forward(self, m_hat: torch.Tensor, m_tilde: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         huber, rank = 0.0, 0.0
@@ -138,7 +140,8 @@ class IQARankingLoss(nn.Module):
             huber = huber + F.huber_loss(pred, gt, delta=self.huber_delta)
             d_gt = gt.unsqueeze(2) - gt.unsqueeze(1)
             d_pred = pred.unsqueeze(2) - pred.unsqueeze(1)
-            valid = (d_gt > 1e-6).float()
+            margin = self.rank_margin[k] if k < len(self.rank_margin) else self.rank_margin[-1]
+            valid = (d_gt > max(margin, 1e-6)).float()
             rank = rank + (F.relu(d_gt - d_pred) * valid).sum() / valid.sum().clamp_min(1.0)
 
         return huber + self.lambda_rank * rank, huber.detach(), rank.detach()
