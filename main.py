@@ -30,7 +30,7 @@ log = logging.getLogger('ct-denoiser')
 CSV_FIELDS = ['epoch', 'lr', 'time_s', 'loss_pi', 'loss_v', 'entropy', 'approx_kl', 'clip_frac',
               'train_return', 'train_psnr', 'train_steps',
               'val_return', 'val_psnr', 'val_ssim', 'val_steps',
-              'val_ldct_psnr', 'val_ldct_ssim', 'val_denoiser_psnr', 'val_denoiser_ssim']
+              'val_ldct_psnr', 'val_ldct_ssim', 'val_denoiser_psnr', 'val_denoiser_ssim', 'gpu_mem_gb']
 
 def eval_loader(loader: DataLoader, max_items: int, batch_size: int, num_workers: int) -> DataLoader:
     ds = loader.dataset
@@ -180,16 +180,26 @@ def main(args: argparse.Namespace) -> None:
     if device.type == 'cuda':
         torch.backends.cudnn.benchmark = True
     gpus = select_gpus(device, args.n_gpus)
-    log.info('run=%s device=%s amp=%s', run_name, device, amp)
+    log.info('run=%s device=%s gpus=%s amp=%s', run_name, device,
+             [torch.cuda.get_device_name(i) for i in gpus], amp)
     log_launch(run_dir, 'eval' if args.eval else 'resume' if args.resume else 'train', args, config, gpus)
 
     cache_dir = Path(args.cache_dir or config['cache_dir'])
-    common = dict(data_root=config['data_root'], cache_dir=cache_dir, n_slices=config['n_slices'], seed=args.seed)
+    common = dict(data_root=config['data_root'],
+                  cache_dir=cache_dir,
+                  n_slices=config['n_slices'],
+                  seed=args.seed,
+                  body_mask=True)
 
     denoiser = load_denoiser(config['denoiser_config'], config['denoiser_ckpt'], device, amp)
     log.info('base denoiser loaded from %s', config['denoiser_ckpt'])
+
+    if len(gpus) > 1:
+        denoiser.model = torch.nn.DataParallel(denoiser.model, device_ids=gpus)
+    
     env = CTDenoiseEnv(denoiser, env_cfg['max_steps'], RewardConfig(**env_cfg['reward']), device=device)
-    policy = PolicyNet(config['n_slices'] + 3, N_ACTIONS, env_cfg['max_steps'], **pol_cfg).to(device)
+    policy = PolicyNet(env.obs_channels, N_ACTIONS, env_cfg['max_steps'], **pol_cfg).to(device)
+    net = torch.nn.DataParallel(policy, device_ids=gpus) if len(gpus) > 1 else policy
     log.info('policy params: %d', sum(p.numel() for p in policy.parameters()))
 
     if args.eval:
@@ -197,7 +207,8 @@ def main(args: argparse.Namespace) -> None:
         test_loader = eval_loader(get_loader(split='test', num_workers=0, **common), 0,
                                   config['val_batch_size'], args.num_workers)
         rows = []
-        test, seqs = evaluate_policy(env, policy, test_loader, amp, desc='[test]', rows=rows)
+        test, seqs = evaluate_policy(env, net, test_loader, amp, desc='[test]', rows=rows)
+        
         with (run_dir / 'test_slices.csv').open('w', newline='') as f:
             writer = csv.DictWriter(f, list(rows[0]))
             writer.writeheader()
@@ -205,6 +216,7 @@ def main(args: argparse.Namespace) -> None:
         (run_dir / config['eval_output']).write_text(json.dumps({**test, 'sequences': seqs.most_common(20)}, indent=1))
         log.info('test | %s', ' '.join(f'{k}={v:.4g}' for k, v in test.items()))
         log.info('top sequences: %s', seqs.most_common(5))
+        
         return
 
     train_loader = get_loader(split='train', batch_size=config['batch_size'], num_workers=args.num_workers,
@@ -235,11 +247,15 @@ def main(args: argparse.Namespace) -> None:
             log.info('early stopping after epoch %d: no val return improvement in %d validations', epoch - 1, stale)
             break
         t0, stats, tr = time.time(), Counter(), Counter()
+
+        for i in gpus:
+            torch.cuda.reset_peak_memory_stats(i)
+        
         pbar = tqdm(range(config['rollouts_per_epoch']), desc=f'Epoch {epoch}/{config["epochs"]} [ppo]',
                     unit='rollout', dynamic_ncols=True)
         for it in pbar:
-            traj, info = rollout(env, policy, next(batches), amp)
-            stats.update(ppo_update(policy, opt, scaler, traj, ppo_cfg, amp))
+            traj, info = rollout(env, net, next(batches), amp)
+            stats.update(ppo_update(net, opt, scaler, traj, ppo_cfg, amp))
             tr.update({'return': torch.stack([s['r'] for s in traj]).sum(0).mean().item(), 'psnr': info['psnr'],
                        'steps': torch.stack([s['alive'] & (s['a'] != STOP) for s in traj]).sum(0).float().mean().item()})
             pbar.set_postfix(ret=f"{tr['return'] / (it + 1):.4f}", psnr=f"{tr['psnr'] / (it + 1):.2f}")
@@ -252,7 +268,7 @@ def main(args: argparse.Namespace) -> None:
                **{k: v / R for k, v in stats.items()}, **{f'train_{k}': v / R for k, v in tr.items()}}
 
         if epoch % args.val_every == 0 or epoch == config['epochs']:
-            val, seqs = evaluate_policy(env, policy, val_loader, amp, desc=f'Epoch {epoch} [val]')
+            val, seqs = evaluate_policy(env, net, val_loader, amp, desc=f'Epoch {epoch} [val]')
             row.update({f'val_{k}': v for k, v in val.items()})
             log.info('val top sequences: %s', seqs.most_common(5))
             if row['val_return'] > best:
@@ -262,6 +278,7 @@ def main(args: argparse.Namespace) -> None:
             else:
                 stale += 1
                 log.info('no improvement %d/%d (best val return %.4f)', stale, patience, best)
+        row['gpu_mem_gb'] = max((torch.cuda.max_memory_allocated(i) for i in gpus), default=0) / 1024**3
 
         save_policy(last_path, policy, opt, scaler, epoch, best, stale, args, row)
         with csv_path.open('a', newline='') as f:

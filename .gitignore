@@ -6,7 +6,13 @@ checkpoints/
 results/
 data/
 *.ipynb
+test.*
+infer_*.py
 
 policynet/test*.py
+Filter2Noise/
+Noise2Flow/
+Sample-Aware-TTA/
 
 CLAUDE.md
+drafts/

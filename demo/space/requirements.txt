@@ -1,0 +1,6 @@
+torch==2.13.0
+numpy
+scipy
+pandas
+pydicom==3.0.2
+tqdm

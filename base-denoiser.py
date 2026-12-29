@@ -25,7 +25,9 @@ CSV_FIELDS = ['epoch', 'lr', 'train_loss', 'time_s',
               'grad_norm_mean', 'grad_norm_max', 'loss_scale', 'skipped_steps', 'gpu_mem_gb',
               'val_loss', 'val_psnr', 'val_ssim', 'val_rmse_hu',
               'val_ldct_psnr', 'val_ldct_ssim', 'val_ldct_rmse_hu',
-              'val_aug_psnr', 'val_aug_ssim', 'val_aug_rmse_hu', 'val_aug_ldct_psnr', 'val_robust_psnr']
+              'val_aug_psnr', 'val_aug_ssim', 'val_aug_rmse_hu', 'val_aug_ldct_psnr', 'val_robust_psnr',
+###
+              'val_aug_loss', 'val_aug_ldct_ssim', 'val_aug_ldct_rmse_hu']
 
 @torch.no_grad()
 def evaluate(model, loader, device, amp: bool, w, loss: str, desc: str='eval', rows: list | None=None, augment=None) -> dict:
@@ -194,6 +196,8 @@ def main(args: argparse.Namespace) -> None:
     # Resume training
     start, best, stale = 1, -math.inf, 0
     best_robust = -math.inf
+    ###
+    resumed_row = None
     patience = config.get('max_patience', 10)
     if args.resume:
         ck = torch.load(last_path, map_location='cpu', weights_only=False)
@@ -213,10 +217,20 @@ def main(args: argparse.Namespace) -> None:
 
         log.info('resumed from %s at epoch %d (best val PSNR %.3f, no improvement %d/%d)',
                  last_path, ck['epoch'], best, stale, patience)
+        ###
+        resumed_row = ck.get('metrics')
         del ck
 
     csv_path = run_dir / 'metrics.csv'
     prepare_metrics_csv(csv_path, CSV_FIELDS, start, args.resume)
+    ###
+    if resumed_row and int(resumed_row.get('epoch', 0)) == start - 1:
+        with csv_path.open(newline='') as f:
+            logged = {int(r['epoch']) for r in csv.DictReader(f)}
+        if start - 1 not in logged:
+            with csv_path.open('a', newline='') as f:
+                csv.DictWriter(f, CSV_FIELDS, restval='', extrasaction='ignore').writerow(resumed_row)
+            log.info('recovered missing metrics.csv row for epoch %d from %s', start - 1, last_path)
 
     def denoise_fn(inp):
         with torch.autocast(device.type, enabled=amp):
@@ -321,7 +335,8 @@ def main(args: argparse.Namespace) -> None:
         save_ckpt(last_path, model, opt, sched, scaler, epoch, best, stale, args, row, {'best_robust': best_robust})
 
         with csv_path.open('a', newline='') as f:
-            csv.DictWriter(f, CSV_FIELDS, restval='').writerow(row)
+            ###
+            csv.DictWriter(f, CSV_FIELDS, restval='', extrasaction='ignore').writerow(row)
         log.info('epoch %d | %s', epoch, ' '.join(f'{k}={v:.4g}' for k, v in row.items() if k != 'epoch'))
 
     if aug and robust_path.exists():
