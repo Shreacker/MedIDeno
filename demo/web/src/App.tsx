@@ -4,6 +4,7 @@ import Dropzone from './components/Dropzone'
 import History from './components/History'
 import { ScoreTable, Steps, TOOLS } from './components/Report'
 import Stack from './components/Stack'
+import ThemeToggle from './components/ThemeToggle'
 import Viewer from './components/Viewer'
 import { loadFiles, modelInput, type Series, type Skipped } from './dicom'
 import { addRun, clearRuns, deleteRun, listRuns, type Run } from './history'
@@ -119,15 +120,15 @@ export default function App() {
     <>
       <nav className="nav">
         <a className="nav__logo" href="#top">MedIDeno</a>
-        <a href="#history">History</a>
         <button className={`badge status status--${status}`} disabled={status !== 'offline'} onClick={() => void wake()}>
           {STATUS[status]}{status === 'offline' && ', retry'}
         </button>
+        <ThemeToggle />
       </nav>
 
       <main id="top">
         <header className="container hero">
-          <div>
+          <div className="hero__text">
             <h1>Clean up low‑dose chest CT</h1>
             <p>A PPO policy looks at your slice, picks up to 5 denoising tools in order, and stops when it is done.</p>
             <span className="badge sticker">13 actions</span>

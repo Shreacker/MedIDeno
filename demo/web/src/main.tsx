@@ -6,6 +6,8 @@ import './styles.css'
 import { createRoot } from 'react-dom/client'
 import App from './App'
 import { wake } from './api'
+import { startSquareCursor } from './cursor'
 
 wake()
+startSquareCursor()
 createRoot(document.getElementById('root')!).render(<App />)

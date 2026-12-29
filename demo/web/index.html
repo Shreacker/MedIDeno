@@ -4,6 +4,13 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="description" content="Denoise low-dose chest CT slices with a PPO policy that picks its own tools." />
+    <script>
+      let theme
+      try {
+        theme = localStorage.getItem('theme')
+      } catch {}
+      document.documentElement.dataset.theme = theme ?? (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
+    </script>
     <title>MedIDeno</title>
     <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect x='2' y='2' width='28' height='28' rx='4' fill='%239ef01a' stroke='%23000' stroke-width='4'/></svg>" />
   </head>

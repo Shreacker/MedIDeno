@@ -3,7 +3,7 @@ import type { Slice } from '../dicom'
 import type { WindowName } from '../image'
 import CtCanvas from './CtCanvas'
 
-const STEP = 26
+const STEP = 15
 const CARD = 96
 const POP = 200
 const PUSH = (POP - STEP) / 2
@@ -15,13 +15,18 @@ export default function Stack({ slices, selected, window, onSelect }: Props) {
   const view = useRef<HTMLDivElement>(null)
   const last = useRef(selected ?? slices.length >> 1)
   const [hover, setHover] = useState<number | null>(null)
-  const [range, setRange] = useState([0, 60])
+  const [seen, setSeen] = useState({ from: 0, to: 60, left: 0, width: 0 })
   const total = slices.length
   const width = total * STEP + 2 * PAD
 
   const measure = () => {
     const { scrollLeft, clientWidth } = view.current!
-    setRange([Math.floor((scrollLeft - PAD - POP) / STEP), Math.ceil((scrollLeft + clientWidth + POP) / STEP)])
+    setSeen({
+      from: Math.floor((scrollLeft - PAD - POP) / STEP),
+      to: Math.ceil((scrollLeft + clientWidth + POP) / STEP),
+      left: scrollLeft,
+      width: clientWidth,
+    })
   }
   useEffect(() => {
     const el = view.current!
@@ -37,6 +42,11 @@ export default function Stack({ slices, selected, window, onSelect }: Props) {
     const x = e.clientX - el.getBoundingClientRect().left - el.clientLeft + el.scrollLeft - PAD
     return Math.min(total - 1, Math.max(0, Math.floor(x / STEP)))
   }
+  const onScrollbar = (e: { clientY: number }) => {
+    const el = view.current!
+    return e.clientY >= el.getBoundingClientRect().top + el.clientTop + el.clientHeight
+  }
+  const point = (e: PointerEvent) => (onScrollbar(e) ? setHover(null) : focus(indexAt(e)))
   const focus = (i: number) => {
     last.current = i
     setHover(i)
@@ -57,11 +67,12 @@ export default function Stack({ slices, selected, window, onSelect }: Props) {
   }
 
   const cards = []
-  for (let i = Math.max(0, range[0]); i <= Math.min(total - 1, range[1]); i++) {
+  for (let i = Math.max(0, seen.from); i <= Math.min(total - 1, seen.to); i++) {
     const popped = i === hover
     const shift = hover === null || popped ? 0 : i < hover ? -PUSH : PUSH
     const x = PAD + i * STEP + shift - (popped ? PUSH : 0)
-    const style = { transform: `translate(${x}px, ${popped ? -12 : 0}px)`, width: popped ? POP : CARD, zIndex: popped ? total + 1 : i }
+    const resting = hover !== null && i < hover ? Math.min(CARD, (hover - i) * STEP + 3) : CARD
+    const style = { transform: `translateX(${x}px)`, width: popped ? POP : resting, zIndex: i }
     if (i === selected) {
       cards.push(<div key={`slot-${i}`} className="slot" style={{ ...style, width: popped ? POP : STEP }} aria-hidden />)
       continue
@@ -73,33 +84,41 @@ export default function Stack({ slices, selected, window, onSelect }: Props) {
         role="option"
         aria-selected={false}
         aria-label={`Slice ${i + 1} of ${total}`}
-        className={`slice${popped ? ' slice--pop' : ''}`}
+        className={`slice${popped ? ' slice--away' : ''}`}
         style={style}
-      >
-        <CtCanvas hu={slices[i].hu} window={window} size={128} />
-        {popped && <span className="slice__n">{i + 1} / {total}</span>}
-      </div>,
+      />,
     )
   }
 
+  const pulled = hover !== null && hover !== selected ? hover : null
+  const pulledLeft = pulled === null ? 0 : Math.min(seen.width - POP, Math.max(0, PAD + pulled * STEP - PUSH - seen.left))
+
   return (
-    <div
-      ref={view}
-      className="stack"
-      role="listbox"
-      tabIndex={0}
-      aria-label="CT slices. Use the arrow keys to browse and Enter to choose."
-      aria-activedescendant={hover !== null && hover !== selected ? `slice-${hover}` : undefined}
-      onScroll={measure}
-      onPointerMove={(e: PointerEvent) => focus(indexAt(e))}
-      onPointerDown={(e: PointerEvent) => focus(indexAt(e))}
-      onPointerLeave={(e: PointerEvent) => e.pointerType === 'mouse' && setHover(null)}
-      onFocus={(e) => e.target.matches(':focus-visible') && setHover(last.current)}
-      onBlur={() => setHover(null)}
-      onKeyDown={onKeyDown}
-      onClick={(e) => onSelect(indexAt(e))}
-    >
-      <div className="stack__track" style={{ width }}>{cards}</div>
+    <div className="stack-area">
+      <div
+        ref={view}
+        className="stack"
+        role="listbox"
+        tabIndex={0}
+        aria-label="CT slices. Use the arrow keys to browse and Enter to choose."
+        aria-activedescendant={hover !== null && hover !== selected ? `slice-${hover}` : undefined}
+        onScroll={measure}
+        onPointerMove={point}
+        onPointerDown={point}
+        onPointerLeave={(e: PointerEvent) => e.pointerType === 'mouse' && setHover(null)}
+        onFocus={(e) => e.target.matches(':focus-visible') && setHover(last.current)}
+        onBlur={() => setHover(null)}
+        onKeyDown={onKeyDown}
+        onClick={(e) => !onScrollbar(e) && onSelect(indexAt(e))}
+      >
+        <div className="stack__track" style={{ width }}>{cards}</div>
+      </div>
+      {pulled !== null && (
+        <div key={pulled} className="slice slice--pop" style={{ left: pulledLeft, width: POP, height: POP }} aria-hidden>
+          <CtCanvas hu={slices[pulled].hu} window={window} size={128} />
+          <span className="slice__n">{pulled + 1} / {total}</span>
+        </div>
+      )}
     </div>
   )
 }

@@ -25,11 +25,28 @@ await page.getByTestId('files').setInputFiles(files.slice(0, 60))
 const stack = page.getByRole('listbox')
 await stack.waitFor()
 await stack.scrollIntoViewIfNeeded()
+check('resting cards are blank', (await page.locator('.stack-area canvas').count()) === 0 && (await page.locator('.slice').count()) > 30)
 const box = await stack.boundingBox()
 await page.mouse.move(box.x + box.width / 2, box.y + 130)
 await page.waitForTimeout(300)
 const label = await page.locator('.slice__n').innerText()
 check(`hover pops one numbered slice (${label})`, /^\d+ \/ 60$/.test(label))
+check('only the hovered card shows an image', (await page.locator('.stack-area canvas').count()) === 1)
+const out = await page.evaluate(() => {
+  const [s, c] = ['.stack', '.slice--pop'].map((q) => document.querySelector(q).getBoundingClientRect())
+  document.querySelector('.slice--pop').style.pointerEvents = 'auto'
+  const top = [0.1, 0.5, 0.9].every((f) => document.elementFromPoint(c.left + c.width * f, c.top + 20)?.closest('.slice--pop'))
+  return { top, below: (c.bottom - s.bottom) / c.height, square: c.width === c.height, inside: c.left >= s.left && c.right <= s.right }
+})
+check(`a third hangs out ${JSON.stringify(out)}`, Math.abs(out.below - 1 / 3) < 0.01 && out.square && out.inside && out.top)
+for (const x of [8, box.width - 8]) {
+  await page.mouse.move(box.x + x, box.y + 100)
+  await page.waitForTimeout(200)
+  const c = await page.locator('.slice--pop').boundingBox()
+  check('stays within the stack at the edge', c.x >= box.x && c.x + c.width <= box.x + box.width)
+}
+await page.mouse.move(box.x + box.width / 2, box.y + 130)
+await page.waitForTimeout(300)
 await shot('2-stack')
 await page.mouse.down()
 await page.mouse.up()
